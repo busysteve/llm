@@ -1,3 +1,4 @@
+#include "llm/chatml.hpp"
 #include "llm/data.hpp"
 #include "llm/generate.hpp"
 #include "llm/hf_tokenizer.hpp"
@@ -45,6 +46,7 @@ struct Options {
   float top_p = 0.9f;
   int seed = 1;
   std::string prompt;
+  bool chatml = false;
 };
 
 void usage() {
@@ -54,6 +56,8 @@ void usage() {
       "--from contains model.bin and, by default, tokenizer.bpe or tokenizer.json.\n"
       "LIST is one text path per line. Blank lines and lines starting with # are\n"
       "ignored. A relative path is resolved from the directory that contains LIST.\n"
+      "--chatml splits each file on a blank line. Each ChatML document is encoded\n"
+      "with its own eos token.\n"
       "\n"
       "Encodes LIST with that tokenizer, keeps training the checkpoint, and writes\n"
       "a new directory. The vocab and the model shape stay as they are in the\n"
@@ -73,14 +77,19 @@ void usage() {
       "  --lr FLOAT                 default 1e-4\n"
       "  --wd FLOAT                 default 0.1, fresh AdamW only\n"
       "  --resume                   keep AdamW moments from the checkpoint\n"
-      "  --prompt TEXT              default: opening of the first new file\n"
+      "  --prompt TEXT              default: opening of the first new file.\n"
+      "                             With --chatml, the first user turn plus\n"
+      "                             the assistant head.\n"
+      "  --chatml                   each file is ChatML. A blank line separates\n"
+      "                             documents. Each document gets its own eos.\n"
       "  --max-new-tokens N         default 80\n"
       "  --temperature FLOAT        default 0.8 (0 is greedy)\n"
       "  --top-k N                  default 40 (0 disables)\n"
       "  --top-p FLOAT              default 0.9\n"
       "  --seed N                   default 1\n"
       "\n"
-      "Each new file is encoded with an eos token appended. Without --resume the\n"
+      "Each new file is encoded with an eos token appended. With --chatml, each\n"
+      "document is that string. Without --resume the\n"
       "run builds a new AdamW. With --resume the checkpoint moments and optimizer\n"
       "step are kept, and --wd is ignored. The cosine floor is one tenth of --lr.\n",
       stderr);
@@ -136,6 +145,7 @@ Options parse(int argc, char** argv) {
     else if (flag == "--top-k") opt.top_k = need_int(i, argc, argv);
     else if (flag == "--top-p") opt.top_p = need_float(i, argc, argv);
     else if (flag == "--seed") opt.seed = need_int(i, argc, argv);
+    else if (flag == "--chatml") opt.chatml = true;
     else throw std::runtime_error(argv[i]);
   }
   if (help) {
@@ -238,13 +248,25 @@ int main(int argc, char** argv) {
         : llm::Tokenizer::load_directory(tokenizer_source);
     std::vector<std::string> books;
     books.reserve(paths.size());
+    std::string first_user;
     int64_t bytes = 0;
     for (const std::filesystem::path& path : paths) {
-      books.push_back(read_book(path));
-      bytes += static_cast<int64_t>(books.back().size());
-      std::fprintf(stderr, "read %s (%zu bytes)\n", path.string().c_str(), books.back().size());
+      const std::string text = read_book(path);
+      bytes += static_cast<int64_t>(text.size());
+      if (opt.chatml) {
+        llm::ChatMLCorpus corpus = llm::parse_chatml(text);
+        if (first_user.empty()) first_user = corpus.first_user;
+        std::fprintf(stderr, "read %s (%zu bytes, %zu documents)\n", path.string().c_str(),
+                     text.size(), corpus.documents.size());
+        for (llm::ChatMLDocument& doc : corpus.documents) books.push_back(std::move(doc.text));
+      } else {
+        std::fprintf(stderr, "read %s (%zu bytes)\n", path.string().c_str(), text.size());
+        books.push_back(text);
+      }
     }
-    const std::string prompt = opt.prompt.empty() ? opening_of(books.front()) : opt.prompt;
+    const std::string prompt =
+        opt.prompt.empty() ? (opt.chatml ? llm::chatml_prompt(first_user) : opening_of(books.front()))
+                           : opt.prompt;
 
     if (tok->eos_id() < 0) throw std::runtime_error("eos_id");
     llm::EncodeOptions encode_opt;

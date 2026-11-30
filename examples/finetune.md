@@ -21,7 +21,7 @@ notes/fog.txt
 notes/pier.txt
 ```
 
-Each file is read in full and encoded with the existing tokenizer. An eos token is appended so a file boundary is a token. A training window stays inside that file. The tokenizer is not trained again. A corpus shorter than `--seq-len + 1` tokens fails with `finetune: short corpus`. A set of files where none is that long fails the same way.
+Each file is read in full and encoded with the existing tokenizer. An eos token is appended so a file boundary is a token. `--chatml` splits each file on a blank line, and each document gets its own eos. A training window stays inside that file. The tokenizer is not trained again. A corpus shorter than `--seq-len + 1` tokens fails with `finetune: short corpus`. A set of files where none is that long fails the same way.
 
 Use text you have the rights to train on.
 
@@ -83,7 +83,8 @@ With `--steps` of 100 or more, `model.bin` is also written every 100 steps. The 
 | `--lr FLOAT` | 1e-4 | peak learning rate for this run |
 | `--wd FLOAT` | 0.1 | weight decay for a fresh AdamW |
 | `--resume` | off | keep checkpoint AdamW moments |
-| `--prompt TEXT` | opening of the first new file | text to continue |
+| `--prompt TEXT` | opening of the first new file. With `--chatml`, the first user turn and the assistant head | text to continue |
+| `--chatml` | off | split each file into ChatML documents. Each document is encoded with its own eos |
 | `--max-new-tokens N` | 80 | tokens to sample after training |
 | `--temperature FLOAT` | 0.8 | `0` is greedy |
 | `--top-k N` | 40 | `0` disables top-k |
@@ -100,6 +101,7 @@ Errors print `finetune: <reason>` on stderr and the process exits 1.
 |---|---|
 | `from` | `--from` or `model.bin` is missing |
 | `files` | the list is missing, empty, or names a path that is not a file |
+| `chatml` | `--chatml` and a file has no user turn or is not `user` / `assistant` / `system` turns |
 | `out` | `--out` is missing or is the same directory as `--from` |
 | `short corpus` | the encoded files have fewer than `--seq-len + 1` tokens |
 | `vocab_size` | the tokenizer vocab differs from the checkpoint vocab |

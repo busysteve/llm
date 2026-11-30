@@ -58,6 +58,7 @@ graph TD
 | `include/llm/train.hpp` | `src/train.cpp` | `learning_rate_at` and `Trainer::fit` |
 | `include/llm/rl.hpp` | `src/rl.cpp` | Host `policy_gradient` and `RlTrainer::fit` |
 | `include/llm/generate.hpp` | `src/generate.cpp` | `sample_token` and `Generator::generate` |
+| `include/llm/chatml.hpp` | `src/chatml.cpp` | ChatML documents, the user prompt, and the reply cut |
 
 `presets.cpp` fills a config. It does not construct a `Transformer`. The caller passes that config to `nn::Transformer`.
 
@@ -120,7 +121,7 @@ The examples are separate executables. They link `llm`. They are not part of `li
 
 | Target | Source | Role |
 |---|---|---|
-| `llm_tests` | `tests/test_bpe.cpp`, `test_hf_tokenizer.cpp`, `test_data.cpp`, `test_train.cpp`, `test_rl.cpp` | Tokenizer, Hugging Face tokenizer, ChatML wrap, dataset, presets, trainer, generator, policy gradient |
+| `llm_tests` | `tests/test_bpe.cpp`, `test_hf_tokenizer.cpp`, `test_chatml.cpp`, `test_data.cpp`, `test_train.cpp`, `test_rl.cpp` | Tokenizer, Hugging Face tokenizer, ChatML documents, dataset, presets, trainer, generator, policy gradient |
 | `train_tiny` | `examples/train_tiny.cpp` | Acceptance train of `presets::tiny` |
 | `train_bench` | `examples/train_bench.cpp` | Time eight steps of `presets::tiny` |
 | `train_chat` | `examples/train_chat.cpp` | Train `tiny` and `bert_tiny` on one dialogue tokenizer |

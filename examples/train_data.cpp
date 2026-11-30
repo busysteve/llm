@@ -1,4 +1,5 @@
 #include "llm/bpe.hpp"
+#include "llm/chatml.hpp"
 #include "llm/data.hpp"
 #include "llm/generate.hpp"
 #include "llm/hf_tokenizer.hpp"
@@ -60,6 +61,7 @@ struct Options {
   bool reuse_tokens = false;
   bool tokenize_only = false;
   bool from_stdin = false;
+  bool chatml = false;
   std::string prompt;
   std::optional<int> layers;
   std::optional<int> d_model;
@@ -108,7 +110,8 @@ void usage() {
       "order. Directory symlinks are not followed, and a symbolic link to a\n"
       "file is skipped. --stdin reads one document from standard input instead\n"
       "of LIST or DIR. That document is one tokenizer string, with one eos\n"
-      "token appended.\n"
+      "token appended. --chatml splits each input on a blank line, and each\n"
+      "ChatML document is its own tokenizer string with its own eos.\n"
       "\n"
       "Trains a byte-level BPE tokenizer or loads a Qwen2.5 tokenizer, trains a\n"
       "preset transformer, writes the tokenizer and model.bin, then loads both and\n"
@@ -168,7 +171,8 @@ void usage() {
       "                             --early-stop is positive.\n"
       "  --lr FLOAT                 default 3e-4\n"
       "  --prompt TEXT              default: opening of the first book,\n"
-      "                             or of the stdin document\n"
+      "                             or of the stdin document. With --chatml,\n"
+      "                             the first user turn plus the assistant head.\n"
       "  --max-new-tokens N         default 80\n"
       "  --temperature FLOAT        default 0.8 (0 is greedy)\n"
       "  --top-k N                  default 40 (0 disables)\n"
@@ -189,8 +193,13 @@ void usage() {
       "                             instead of --files. Paths are sorted.\n"
       "  --stdin                    read one document from standard input\n"
       "                             instead of --files or --dir.\n"
+      "  --chatml                   each input is ChatML. A blank line\n"
+      "                             separates documents. Each document gets\n"
+      "                             its own eos token.\n"
       "\n"
       "Each book is one tokenizer string, then encoded with an eos token appended.\n"
+      "With --chatml, each document is that string. The default continuation\n"
+      "prompt is the first user turn, closed, then <|im_start|>assistant.\n"
       "A training window stays inside one file. Tokenizer training updates the\n"
       "pairs a merge touches, so a large vocab on long books is still the slow\n"
       "part. --vocab 1024 is a faster first run.\n"
@@ -287,6 +296,7 @@ Options parse(int argc, char** argv) {
     else if (flag == "--reuse-tokens") opt.reuse_tokens = true;
     else if (flag == "--tokenize-only") opt.tokenize_only = true;
     else if (flag == "--stdin") opt.from_stdin = true;
+    else if (flag == "--chatml") opt.chatml = true;
     else throw std::runtime_error(argv[i]);
   }
   if (help) {
@@ -404,6 +414,16 @@ std::string read_book(const std::filesystem::path& path) {
   return text;
 }
 
+void append_text(std::vector<std::string>& books, std::string text, bool chatml, std::string& first_user) {
+  if (!chatml) {
+    books.push_back(std::move(text));
+    return;
+  }
+  llm::ChatMLCorpus corpus = llm::parse_chatml(text);
+  if (first_user.empty()) first_user = corpus.first_user;
+  for (llm::ChatMLDocument& doc : corpus.documents) books.push_back(std::move(doc.text));
+}
+
 std::string opening_of(const std::string& book) {
   size_t i = 0;
   while (i < book.size() && std::isspace(static_cast<unsigned char>(book[i]))) ++i;
@@ -421,6 +441,11 @@ std::string opening_of(const std::string& book) {
   }
   if (end == i) throw std::runtime_error("prompt");
   return book.substr(i, end - i);
+}
+
+std::string default_prompt(const std::string& text, bool chatml) {
+  if (!chatml) return opening_of(text);
+  return llm::chatml_prompt(llm::parse_chatml(text).first_user);
 }
 
 void report_pass(int64_t tokens, int batch, int seq) {
@@ -567,37 +592,57 @@ int main(int argc, char** argv) {
       if (resume_tokens->numel() < static_cast<int64_t>(opt.seq_len) + 1) {
         throw std::runtime_error("short corpus");
       }
-      prompt = opt.prompt.empty() ? opening_of(read_book(paths.front())) : opt.prompt;
+      prompt = opt.prompt.empty() ? default_prompt(read_book(paths.front()), opt.chatml) : opt.prompt;
       std::fprintf(stderr, opt.resume ? "loaded %zu tokens\n" : "reusing %zu tokens\n",
                    resume_tokens->ids().size());
     } else {
       std::vector<std::string> books;
+      std::string first_user;
       int64_t bytes = 0;
       if (opt.from_stdin) {
-        books.push_back(read_stdin());
-        bytes = static_cast<int64_t>(books.back().size());
-        std::fprintf(stderr, "read stdin (%zu bytes)\n", books.back().size());
+        const std::string text = read_stdin();
+        bytes = static_cast<int64_t>(text.size());
+        const size_t before = books.size();
+        append_text(books, text, opt.chatml, first_user);
+        if (opt.chatml) {
+          std::fprintf(stderr, "read stdin (%zu bytes, %zu documents)\n", text.size(),
+                       books.size() - before);
+        } else {
+          std::fprintf(stderr, "read stdin (%zu bytes)\n", text.size());
+        }
       } else {
         books.reserve(paths.size());
         for (const std::filesystem::path& path : paths) {
-          books.push_back(read_book(path));
-          bytes += static_cast<int64_t>(books.back().size());
-          std::fprintf(stderr, "read %s (%zu bytes)\n", path.string().c_str(), books.back().size());
+          const std::string text = read_book(path);
+          bytes += static_cast<int64_t>(text.size());
+          const size_t before = books.size();
+          append_text(books, text, opt.chatml, first_user);
+          if (opt.chatml) {
+            std::fprintf(stderr, "read %s (%zu bytes, %zu documents)\n", path.string().c_str(),
+                         text.size(), books.size() - before);
+          } else {
+            std::fprintf(stderr, "read %s (%zu bytes)\n", path.string().c_str(), text.size());
+          }
         }
       }
-      prompt = opt.prompt.empty() ? opening_of(books.front()) : opt.prompt;
+      if (opt.prompt.empty()) {
+        prompt = opt.chatml ? llm::chatml_prompt(first_user) : opening_of(books.front());
+      } else {
+        prompt = opt.prompt;
+      }
 
       const llm::BpeTokenizer* bpe = nullptr;
       if (opt.qwen_tokenizer) {
         tok = llm::HfTokenizer::load(tokenizer_source);
         if (opt.vocab && *opt.vocab != tok->vocab_size()) throw std::runtime_error("vocab_size");
         if (tok->eos_id() < 0) throw std::runtime_error("eos_id");
-        std::fprintf(stderr, "loaded Qwen2.5 tokenizer from %s, vocab=%d\n",
-                     tokenizer_source.string().c_str(), tok->vocab_size());
+        std::fprintf(stderr, "loaded Qwen2.5 tokenizer from %s, vocab=%d on %zu %s\n",
+                     tokenizer_source.string().c_str(), tok->vocab_size(), books.size(),
+                     opt.chatml ? "documents" : "books");
       } else {
         const int vocab = opt.vocab.value_or(kDefaultVocab);
-        std::fprintf(stderr, "training tokenizer vocab=%d on %zu books, %lld bytes\n", vocab,
-                     books.size(), static_cast<long long>(bytes));
+        std::fprintf(stderr, "training tokenizer vocab=%d on %zu %s, %lld bytes\n", vocab,
+                     books.size(), opt.chatml ? "documents" : "books", static_cast<long long>(bytes));
         auto trained = llm::BpeTokenizer::train(books, vocab);
         bpe = trained.get();
         tok = std::move(trained);

@@ -49,6 +49,21 @@ cat novels/harbor.txt | ./build/train_data --stdin --out run \
 
 stderr prints `read stdin (<bytes> bytes)`. Empty standard input fails with `stdin`. Combining `--stdin` with `--files`, `--dir`, `--resume`, or `--reuse-tokens` fails with `stdin`.
 
+## ChatML
+
+`--chatml` reads each input as ChatML. A blank line separates documents. A document is `<|im_start|>`, a role, a newline, the text, and `<|im_end|>`. The roles are `user`, `assistant`, and `system`. Each document is one tokenizer string, and encoding appends eos, so a window stays inside that document. The same split applies to `--files`, `--dir`, and `--stdin`.
+
+The default continuation prompt is the first user turn, then `<|im_end|>`, a newline, and `<|im_start|>assistant`. `--prompt` replaces that string. `--resume` and `--reuse-tokens` do not encode the files again. With `--chatml` they still use that prompt when `--prompt` is omitted.
+
+A file with no user turn, a missing marker, or any other role fails with `chatml`.
+
+```bash
+./build/train_data --files pairs.txt --out chat-run --chatml \
+  --preset qwen-tiny --vocab 1024 --seq-len 256
+```
+
+`pairs.txt` can name one file that holds many documents. `sentence_extractor` writes that file.
+
 ## Run
 
 A first run with a smaller vocab spends less time in the tokenizer. Tokenizer training counts pairs once, then each merge updates the pieces that contain that pair, in parallel on the CPU, so `--vocab 4096` on long books is the slow part. The GPU steps come after that.
@@ -154,7 +169,7 @@ Load the saved tokenizer and `model.bin` together. `chat` does that for a dialog
 | `--eval-every N` | 0, or `min(50, --steps)` when `--early-stop` is positive | steps between validation evals |
 | `--valid-fraction FLOAT` | 0.1 | fraction of tokens held out as whole files when `--early-stop` is positive |
 | `--lr FLOAT` | 3e-4 | peak learning rate |
-| `--prompt TEXT` | opening of the first file, or of the stdin document | text to continue. With `--dir`, the first file is the first path in lexicographic order |
+| `--prompt TEXT` | opening of the first file, or of the stdin document. With `--chatml`, the first user turn and the assistant head | text to continue. With `--dir`, the first file is the first path in lexicographic order |
 | `--max-new-tokens N` | 80 | tokens to sample after training |
 | `--temperature FLOAT` | 0.8 | `0` is greedy |
 | `--top-k N` | 40 | `0` disables top-k |
@@ -166,6 +181,7 @@ Load the saved tokenizer and `model.bin` together. `chat` does that for a dialog
 | `--tokenize-only` | off | save the tokenizer and tokens and exit before the model |
 | `--dir DIR` | | recurse `DIR` and read every regular file instead of `--files` |
 | `--stdin` | off | read one document from standard input instead of `--files` or `--dir` |
+| `--chatml` | off | split each input into ChatML documents. Each document is encoded with its own eos |
 
 Weight decay stays 0.1. The cosine floor is one tenth of `--lr`. Eval is off unless `--early-stop` is positive. Defaults `--preset tiny`, `--seq-len 256`, and `--batch 4` fit a 12 GB GPU. `small` prefers 24 GB. `base` is a 24 GB model. On a smaller card keep `--seq-len` at 512 or below. `base-medium` is 18 layers at the base width, and `base-large` is 20 layers at the base width. `medium` is 24 layers at width 1024, and `large` is 36 layers at width 1280.
 
@@ -314,6 +330,7 @@ Errors print `train_data: <reason>` on stderr and the process exits 1. Common re
 | `reuse-tokens` | `--reuse-tokens` is combined with `--resume`, or `--out` is missing the tokenizer, `tokens.bin`, or `tokens.meta` |
 | `tokenize-only` | `--tokenize-only` is combined with `--resume` or `--reuse-tokens` |
 | `stdin` | `--stdin` is combined with `--files`, `--dir`, `--resume`, or `--reuse-tokens`, or standard input is empty or cannot be read |
+| `chatml` | `--chatml` and an input is empty of documents, has no user turn, or is not `user` / `assistant` / `system` turns |
 | `adamw` | `--resume` found a checkpoint whose optimizer is not AdamW |
 | `optimizer block missing` | `--resume` found a checkpoint with no optimizer |
 | a flag name | the flag is unknown, or its value is missing or not a number |

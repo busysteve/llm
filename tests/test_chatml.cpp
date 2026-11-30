@@ -1,0 +1,80 @@
+#include "llm/chatml.hpp"
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <stdexcept>
+#include <string>
+
+namespace {
+
+#define CHECK(cond)                                                                  \
+  do {                                                                               \
+    if (!(cond)) {                                                                   \
+      std::fprintf(stderr, "CHECK failed: %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+      std::exit(1);                                                                  \
+    }                                                                                \
+  } while (0)
+
+template <typename F>
+void check_runtime(F&& call, const char* message) {
+  try {
+    call();
+  } catch (const std::runtime_error& error) {
+    CHECK(std::strcmp(error.what(), message) == 0);
+    return;
+  }
+  CHECK(false);
+}
+
+}  // namespace
+
+void run_chatml_tests() {
+  const std::string file =
+      "<|im_start|>user\n"
+      "Who rings the bell at dawn?<|im_end|>\n"
+      "<|im_start|>assistant\n"
+      "The keeper rings the bell at dawn.<|im_end|>\n"
+      "\n"
+      "<|im_start|>system\n"
+      "Be brief.<|im_end|>\n"
+      "<|im_start|>user\n"
+      "Tell me about keeper.<|im_end|>\n"
+      "<|im_start|>assistant\n"
+      "The keeper rings the bell at dawn.<|im_end|>\n";
+  const llm::ChatMLCorpus corpus = llm::parse_chatml(file);
+  CHECK(corpus.documents.size() == 2);
+  CHECK(corpus.turns == 2);
+  CHECK(corpus.first_user == "Who rings the bell at dawn?");
+  CHECK(corpus.documents[0].turns.size() == 2);
+  CHECK(corpus.documents[1].turns[0].role == "system");
+  CHECK(corpus.documents[1].turns[1].content == "Tell me about keeper.");
+  CHECK(corpus.text == file);
+  CHECK(llm::parse_chatml(corpus.documents[0].text).documents.size() == 1);
+
+  const std::string crlf = "<|im_start|>user\r\nWho?\r\n<|im_end|>\r\n<|im_start|>assistant\r\nHi.\r\n<|im_end|>\r\n";
+  const llm::ChatMLCorpus lines = llm::parse_chatml(crlf);
+  CHECK(lines.documents.size() == 1);
+  CHECK(lines.first_user == "Who?");
+  CHECK(lines.documents[0].turns[1].content == "Hi.");
+
+  const std::string quoted =
+      "<|im_start|>user\nSay \"hi\"<|im_end|>\n"
+      "<|im_start|>assistant\nLine\n\tand café<|im_end|>\n";
+  const llm::ChatMLCorpus raw = llm::parse_chatml(quoted);
+  CHECK(raw.documents[0].turns[0].content == "Say \"hi\"");
+  CHECK(raw.documents[0].turns[1].content == "Line\n\tand café");
+
+  CHECK(llm::chatml_prompt("Who?") ==
+        "<|im_start|>user\nWho?<|im_end|>\n<|im_start|>assistant\n");
+  CHECK(llm::cut_chatml_reply("The keeper.<|im_end|>\n<|im_start|>user") == "The keeper.");
+  CHECK(llm::cut_chatml_reply("The keeper.\n<|im_start|>user\nnext") == "The keeper.");
+  CHECK(llm::cut_chatml_reply("hello") == "hello");
+
+  check_runtime([] { llm::parse_chatml(""); }, "chatml");
+  check_runtime([] { llm::parse_chatml("The keeper rings the bell.\n"); }, "chatml");
+  check_runtime([] { llm::parse_chatml("<|im_start|>user\nWho?"); }, "chatml");
+  check_runtime([] { llm::parse_chatml("<|im_start|>tool\nHi.<|im_end|>\n"); }, "chatml");
+  check_runtime([] { llm::parse_chatml("<|im_start|>assistant\nHi.<|im_end|>\n"); }, "chatml");
+  check_runtime([] { llm::chatml_prompt(""); }, "chatml");
+}
