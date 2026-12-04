@@ -43,14 +43,6 @@ class HfTokenizer : public Tokenizer {
     bool single_word = false;
   };
 
-  struct MergeHash {
-    size_t operator()(const std::pair<std::string, std::string>& key) const noexcept {
-      const size_t left = std::hash<std::string>{}(key.first);
-      const size_t right = std::hash<std::string>{}(key.second);
-      return left ^ (right + 0x9e3779b97f4a7c15ULL + (left << 6) + (left >> 2));
-    }
-  };
-
   struct Hit {
     int32_t id = 0;
     size_t end = 0;
@@ -72,12 +64,21 @@ class HfTokenizer : public Tokenizer {
   bool add_prefix_space_ = false;
   bool strip_prefix_space_ = false;
   bool ignore_merges_ = false;
+  bool has_lstrip_ = false;
   Pretok pretok_ = Pretok::Gpt2;
   std::vector<int32_t> stop_ids_;
   std::unordered_map<std::string, int32_t> vocab_;
   std::vector<std::string> id_to_token_;
-  std::unordered_map<std::pair<std::string, std::string>, int, MergeHash> merge_rank_;
+  std::vector<char> is_added_;
+  int32_t byte_syms_[256] = {};
+  std::vector<int32_t> sym_to_vocab_;
+  struct MergeTarget {
+    int rank = 0;
+    int32_t merged_sym = -1;
+  };
+  std::unordered_map<uint64_t, MergeTarget> merge_id_rank_;
   std::vector<Added> added_;
+  std::vector<size_t> added_by_byte_[256];
 };
 
 }  // namespace llm

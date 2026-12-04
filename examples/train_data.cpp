@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <cmath>
 #include <csignal>
 #include <cstdint>
@@ -234,16 +235,23 @@ std::string need(int& i, int argc, char** argv) {
 int need_int(int& i, int argc, char** argv) {
   const std::string text = need(i, argc, argv);
   char* end = nullptr;
+  errno = 0;
   const long value = std::strtol(text.c_str(), &end, 10);
-  if (end == text.c_str() || *end != '\0') throw std::runtime_error(argv[i - 1]);
+  if (errno == ERANGE || end == text.c_str() || *end != '\0' ||
+      value < std::numeric_limits<int>::min() || value > std::numeric_limits<int>::max()) {
+    throw std::runtime_error(argv[i - 1]);
+  }
   return static_cast<int>(value);
 }
 
 float need_float(int& i, int argc, char** argv) {
   const std::string text = need(i, argc, argv);
   char* end = nullptr;
+  errno = 0;
   const float value = std::strtof(text.c_str(), &end);
-  if (end == text.c_str() || *end != '\0') throw std::runtime_error(argv[i - 1]);
+  if (errno == ERANGE || end == text.c_str() || *end != '\0' || !std::isfinite(value)) {
+    throw std::runtime_error(argv[i - 1]);
+  }
   return value;
 }
 
@@ -304,6 +312,17 @@ Options parse(int argc, char** argv) {
     usage();
     std::exit(0);
   }
+  if (opt.seq_len < 1) throw std::runtime_error("seq_len");
+  if (opt.batch < 1) throw std::runtime_error("batch");
+  if (opt.steps < 1) throw std::runtime_error("steps");
+  if (opt.accum < 1) throw std::runtime_error("accum");
+  if (opt.warmup < 0) throw std::runtime_error("warmup");
+  if (opt.log_every < 0) throw std::runtime_error("log_every");
+  if (opt.lr < 0.f) throw std::runtime_error("lr");
+  if (opt.max_new_tokens < 1) throw std::runtime_error("max_new_tokens");
+  if (opt.temperature < 0.f) throw std::runtime_error("temperature");
+  if (opt.top_k < 0) throw std::runtime_error("top_k");
+  if (!(opt.top_p > 0.f && opt.top_p <= 1.f)) throw std::runtime_error("top_p");
   if (!eval_every_set) {
     opt.eval_every = (opt.early_stop > 0 && opt.steps > 0) ? std::min(opt.steps, 50) : 0;
   }
@@ -540,13 +559,24 @@ nn::TransformerConfig model_config(const Options& opt, int vocab) {
   return config;
 }
 
-bool same_config(const nn::TransformerConfig& a, const nn::TransformerConfig& b) {
+bool same_config(const nn::TransformerConfig& lhs, const nn::TransformerConfig& rhs) {
+  const nn::TransformerConfig a = nn::apply_bias_flags(lhs);
+  const nn::TransformerConfig b = nn::apply_bias_flags(rhs);
   return a.vocab_size == b.vocab_size && a.d_model == b.d_model && a.num_heads == b.num_heads &&
          a.num_layers == b.num_layers && a.d_ff == b.d_ff && a.max_seq_len == b.max_seq_len &&
          a.dropout == b.dropout && a.tie_embeddings == b.tie_embeddings && a.bias == b.bias &&
          a.activation == b.activation && a.positional == b.positional && a.head_dim == b.head_dim &&
          a.num_kv_heads == b.num_kv_heads && a.qk_norm == b.qk_norm && a.rope_theta == b.rope_theta &&
-         a.rms_eps == b.rms_eps && a.causal == b.causal && a.type_vocab_size == b.type_vocab_size;
+         a.rms_eps == b.rms_eps && a.causal == b.causal && a.type_vocab_size == b.type_vocab_size &&
+         a.qkv_bias == b.qkv_bias && a.attn_out_bias == b.attn_out_bias &&
+         a.mlp_bias == b.mlp_bias && a.lm_head_bias == b.lm_head_bias &&
+         a.gelu_tanh == b.gelu_tanh && a.rope_dims == b.rope_dims &&
+         a.sliding_window == b.sliding_window && a.rope_scaling == b.rope_scaling &&
+         a.rope_factor == b.rope_factor && a.rope_low_freq_factor == b.rope_low_freq_factor &&
+         a.rope_high_freq_factor == b.rope_high_freq_factor &&
+         a.rope_original_context == b.rope_original_context && a.post_norm == b.post_norm &&
+         a.embed_norm == b.embed_norm && a.embed_norm_eps == b.embed_norm_eps &&
+         a.final_norm == b.final_norm && a.mlm_head == b.mlm_head;
 }
 
 bool is_file(const std::filesystem::path& path) { return std::filesystem::is_regular_file(path); }
@@ -751,6 +781,15 @@ int main(int argc, char** argv) {
         file_data.emplace(bin_path, meta_path, tok->eos_id());
         train_data = &*file_data;
       }
+      {
+        const int64_t usable = train_data->usable_starts(opt.seq_len);
+        const size_t skipped = train_data->skipped_documents(opt.seq_len);
+        if (skipped > 0) {
+          std::fprintf(stderr, "warning: skipped %zu document(s) shorter than seq_len+1 (%d)\n",
+                       skipped, opt.seq_len + 1);
+        }
+        if (usable < 1) throw std::runtime_error("short corpus");
+      }
 
       nn::Context ctx;
       std::optional<nn::Transformer> fresh;
@@ -823,11 +862,20 @@ int main(int argc, char** argv) {
         }
 
         StopGuard guard;
-        std::mt19937 rng(static_cast<uint32_t>(opt.seed));
+        const uint32_t run_seed =
+            static_cast<uint32_t>(opt.seed) ^
+            static_cast<uint32_t>((done & 0xFFFFFFFFull) * 2654435761ull);
+        std::mt19937 rng(run_seed);
         llm::Trainer trainer(ctx, *model, *optimizer, cfg);
-        trainer.fit(*train_data, valid_data, rng);
-        // A signal already saved this step inside fit. Skip the second write.
-        if (g_stop == 0) model->save(model_path, optimizer);
+        const int last_step = trainer.fit(*train_data, valid_data, rng);
+        const bool eval_ran =
+            opt.early_stop > 0 && cfg.eval_every > 0 &&
+            ((cfg.start_step - 1) / cfg.eval_every) < (last_step / cfg.eval_every);
+        const bool already_saved =
+            g_stop != 0 || last_step < opt.steps || eval_ran ||
+            (cfg.ckpt_every > 0 && last_step % cfg.ckpt_every == 0);
+        // Skip the second write when fit already saved the final checkpoint.
+        if (!already_saved) model->save(model_path, optimizer);
         stopped = g_stop != 0;
         saved_model = true;
       } else {
@@ -855,8 +903,10 @@ int main(int argc, char** argv) {
     gen.top_p = opt.top_p;
     gen.eos_id = loaded_tok->eos_id();
     gen.stop_ids = loaded_tok->stop_ids();
+    if (opt.chatml) gen.encode_options = llm::EncodeOptions{};
     std::mt19937 rng(static_cast<uint32_t>(opt.seed) + 1);
-    const std::string text = generator.generate(prompt, gen, rng);
+    std::string text = generator.generate(prompt, gen, rng);
+    if (opt.chatml) text = llm::cut_chatml_reply(std::move(text));
     std::printf("prompt: %s\ncontinuation: %s\n", prompt.c_str(), text.c_str());
     return 0;
   } catch (const std::exception& error) {

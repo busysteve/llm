@@ -49,6 +49,7 @@ nn::TransformerConfig gpt_width(int vocab_size, int layers, int d_model, int hea
 bool apply_decay(const nn::NamedParam& param) {
   if (param.value == nullptr || param.value->rank() != 2) return false;
   if (param.name.find("ln") != std::string::npos) return false;
+  if (param.name.find("norm") != std::string::npos) return false;
   if (param.name.size() >= 5 && param.name.compare(param.name.size() - 5, 5, ".bias") == 0) {
     return false;
   }

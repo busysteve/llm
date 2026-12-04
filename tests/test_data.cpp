@@ -303,7 +303,14 @@ void run_data_tests() {
     }
     const std::vector<int32_t> short_docs = {1, eos, 2, eos, 3, eos};
     llm::TextDataset too_short(short_docs, 10, eos);
+    CHECK(too_short.usable_starts(2) == 0);
+    CHECK(too_short.skipped_documents(2) == 3);
     check_invalid([&] { too_short.next(ctx, 1, 2, bounded_rng); }, "short corpus");
+
+    const std::vector<int32_t> mixed_docs = {1, eos, 2, 3, 4, eos};
+    llm::TextDataset mixed(mixed_docs, 10, eos);
+    CHECK(mixed.usable_starts(2) == 2);
+    CHECK(mixed.skipped_documents(2) == 1);
 
     const std::vector<int32_t> files = {1, 1, 1, eos, 2, 2, 2, 2, eos, 3, 3, 3, eos};
     const llm::TokenHoldout tail = llm::holdout_documents(files, 2, 0.1f, eos);

@@ -28,6 +28,8 @@ class TextDataset {
   int32_t vocab_size() const;
   int32_t eos_id() const { return eos_id_; }
   const std::vector<int32_t>& ids() const { return ids_; }
+  int64_t usable_starts(int seq_len);
+  size_t skipped_documents(int seq_len);
   Batch next(nn::Context& ctx, int batch_size, int seq_len, std::mt19937& rng);
 
  private:
@@ -44,6 +46,7 @@ class TextDataset {
   int32_t eos_id_ = -1;
   int cached_seq_ = -1;
   int64_t n_starts_ = 0;
+  size_t skipped_docs_ = 0;
   std::vector<StartSpan> starts_;
 };
 

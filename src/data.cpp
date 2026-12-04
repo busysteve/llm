@@ -137,7 +137,9 @@ void TextDataset::build_starts(int seq_len) {
   if (cached_seq_ == seq_len) return;
   starts_.clear();
   n_starts_ = 0;
+  skipped_docs_ = 0;
   cached_seq_ = seq_len;
+  if (seq_len < 1 || numel_ < static_cast<int64_t>(seq_len) + 1) return;
   if (eos_id_ < 0) {
     n_starts_ = numel_ - static_cast<int64_t>(seq_len);
     return;
@@ -152,9 +154,23 @@ void TextDataset::build_starts(int seq_len) {
     if (count > 0) {
       starts_.push_back(StartSpan{doc, n_starts_, count});
       n_starts_ += count;
+    } else {
+      ++skipped_docs_;
     }
     doc = end + 1;
   }
+}
+
+int64_t TextDataset::usable_starts(int seq_len) {
+  if (seq_len < 1) throw std::invalid_argument("seq_len");
+  build_starts(seq_len);
+  return n_starts_;
+}
+
+size_t TextDataset::skipped_documents(int seq_len) {
+  if (seq_len < 1) throw std::invalid_argument("seq_len");
+  build_starts(seq_len);
+  return skipped_docs_;
 }
 
 Batch TextDataset::next(nn::Context& ctx, int batch_size, int seq_len, std::mt19937& rng) {

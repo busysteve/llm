@@ -41,8 +41,12 @@ void apply_repetition(std::vector<float>& logits, float penalty, const int32_t* 
 
 int argmax_id(const std::vector<float>& logits) {
   size_t best = 0;
-  for (size_t i = 1; i < logits.size(); ++i) {
-    if (logits[i] > logits[best]) best = i;
+  float best_val = -std::numeric_limits<float>::infinity();
+  for (size_t i = 0; i < logits.size(); ++i) {
+    if (logits[i] > best_val) {
+      best_val = logits[i];
+      best = i;
+    }
   }
   return static_cast<int>(best);
 }
@@ -60,14 +64,19 @@ void mask_top_k(std::vector<float>& logits, int top_k) {
   }
 }
 
-std::vector<double> softmax(const std::vector<float>& logits) {
+std::vector<double> softmax_scaled(const std::vector<float>& logits, float temperature) {
   float peak = -std::numeric_limits<float>::infinity();
-  for (float value : logits) peak = std::max(peak, value);
+  for (float value : logits) {
+    if (std::isfinite(value) && value > peak) peak = value;
+  }
   std::vector<double> probs(logits.size(), 0.0);
   if (!std::isfinite(peak)) return probs;
+  const double inv_temp = 1.0 / static_cast<double>(temperature);
+  const double peak_d = static_cast<double>(peak);
   double sum = 0.0;
   for (size_t i = 0; i < logits.size(); ++i) {
-    const double p = std::exp(static_cast<double>(logits[i] - peak));
+    if (!std::isfinite(logits[i])) continue;
+    const double p = std::exp((static_cast<double>(logits[i]) - peak_d) * inv_temp);
     probs[i] = p;
     sum += p;
   }
@@ -79,8 +88,12 @@ std::vector<double> softmax(const std::vector<float>& logits) {
 
 void mask_top_p(std::vector<double>& probs, float top_p) {
   if (!(top_p < 1.f)) return;
-  std::vector<int> order(probs.size());
-  std::iota(order.begin(), order.end(), 0);
+  std::vector<int> order;
+  order.reserve(probs.size());
+  for (size_t i = 0; i < probs.size(); ++i) {
+    if (probs[i] > 0.0) order.push_back(static_cast<int>(i));
+  }
+  if (order.size() <= 1) return;
   std::sort(order.begin(), order.end(),
             [&](int a, int b) { return probs[static_cast<size_t>(a)] > probs[static_cast<size_t>(b)]; });
   double cumulative = 0.0;
@@ -94,17 +107,17 @@ void mask_top_p(std::vector<double>& probs, float top_p) {
   }
   for (size_t i = keep; i < order.size(); ++i) probs[static_cast<size_t>(order[i])] = 0.0;
   double sum = 0.0;
-  for (double p : probs) sum += p;
+  for (size_t i = 0; i < keep; ++i) sum += probs[static_cast<size_t>(order[i])];
   if (sum > 0.0) {
-    for (double& p : probs) p /= sum;
+    for (size_t i = 0; i < keep; ++i) probs[static_cast<size_t>(order[i])] /= sum;
   }
 }
 
-int sample_id(const std::vector<double>& probs, std::mt19937& rng) {
+int sample_id(const std::vector<double>& probs, int fallback, std::mt19937& rng) {
   std::uniform_real_distribution<double> dist(0.0, 1.0);
   const double draw = dist(rng);
   double cumulative = 0.0;
-  int last = static_cast<int>(probs.size()) - 1;
+  int last = fallback;
   for (size_t i = 0; i < probs.size(); ++i) {
     if (!(probs[i] > 0.0)) continue;
     last = static_cast<int>(i);
@@ -120,12 +133,12 @@ int pick_id(std::vector<float> logits, const GenerateConfig& cfg, std::mt19937& 
     throw std::invalid_argument("repetition_penalty");
   }
   apply_repetition(logits, cfg.repetition_penalty, seen, n_seen);
-  if (cfg.temperature == 0.f) return argmax_id(logits);
-  for (float& value : logits) value /= cfg.temperature;
+  const int best = argmax_id(logits);
+  if (cfg.temperature == 0.f) return best;
   mask_top_k(logits, cfg.top_k);
-  std::vector<double> probs = softmax(logits);
+  std::vector<double> probs = softmax_scaled(logits, cfg.temperature);
   mask_top_p(probs, cfg.top_p);
-  return sample_id(probs, rng);
+  return sample_id(probs, best, rng);
 }
 
 // Bidirectional blocks have no cache. Each new token is the pad id, which is
@@ -224,6 +237,8 @@ std::string Generator::generate(std::string_view prompt, GenerateConfig cfg, std
   std::vector<int32_t> generated;
   std::vector<int32_t> seen = encoded;
   generated.reserve(static_cast<size_t>(cfg.max_new_tokens));
+  nn::IndexTensor next_ids(*ctx_, {1, 1});
+  int64_t one = 0;
   for (int n = 0; n < cfg.max_new_tokens; ++n) {
     const int32_t id = static_cast<int32_t>(
         sample_token(logits->to_host(), cfg, rng, seen.data(), seen.size(), unavailable_));
@@ -232,9 +247,8 @@ std::string Generator::generate(std::string_view prompt, GenerateConfig cfg, std
     seen.push_back(id);
     if (n + 1 == cfg.max_new_tokens) break;
 
-    std::vector<int64_t> one{int64_t{id}};
-    nn::IndexTensor next_ids(*ctx_, {1, 1});
-    next_ids.copy_from_host(one.data(), next_ids.numel());
+    one = int64_t{id};
+    next_ids.copy_from_host(&one, 1);
     ctx_->synchronize();
     logits = &model_->decode_step(next_ids, state);
   }

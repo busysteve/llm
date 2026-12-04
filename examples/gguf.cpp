@@ -1,6 +1,7 @@
 #include "json.hpp"
 
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -368,13 +369,100 @@ std::vector<uint8_t> read_file(const std::filesystem::path& path) {
   return bytes;
 }
 
-void write_file(const std::filesystem::path& path, const std::vector<uint8_t>& bytes) {
-  std::ofstream out(path, std::ios::binary | std::ios::trunc);
-  if (!out) throw std::runtime_error("write");
-  if (!bytes.empty()) {
-    out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+std::filesystem::path atomic_tmp_path(const std::filesystem::path& path) {
+  static std::atomic<uint64_t> seq{0};
+  const uint64_t id = seq.fetch_add(1, std::memory_order_relaxed);
+  std::filesystem::path tmp = path;
+  tmp += ".tmp." + std::to_string(static_cast<long long>(::getpid())) + "." + std::to_string(id);
+  return tmp;
+}
+
+class AtomicFileWriter {
+ public:
+  explicit AtomicFileWriter(const std::filesystem::path& path)
+      : dest_(path), tmp_(atomic_tmp_path(path)), out_(tmp_, std::ios::binary | std::ios::trunc) {
+    if (!out_) throw std::runtime_error("write");
+    buf_.reserve(65536);
   }
-  if (!out) throw std::runtime_error("write");
+  AtomicFileWriter(const AtomicFileWriter&) = delete;
+  AtomicFileWriter& operator=(const AtomicFileWriter&) = delete;
+  ~AtomicFileWriter() {
+    if (!committed_) {
+      out_.close();
+      std::error_code ec;
+      std::filesystem::remove(tmp_, ec);
+    }
+  }
+  void u8(uint8_t value) {
+    if (buf_.size() >= 65536) flush();
+    buf_.push_back(value);
+    ++written_;
+  }
+  void u16(uint16_t value) {
+    u8(static_cast<uint8_t>(value));
+    u8(static_cast<uint8_t>(value >> 8));
+  }
+  void u32(uint32_t value) {
+    u16(static_cast<uint16_t>(value));
+    u16(static_cast<uint16_t>(value >> 16));
+  }
+  void u64(uint64_t value) {
+    u32(static_cast<uint32_t>(value));
+    u32(static_cast<uint32_t>(value >> 32));
+  }
+  void i32(int32_t value) { u32(static_cast<uint32_t>(value)); }
+  void f32(float value) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &value, sizeof(bits));
+    u32(bits);
+  }
+  void pad8() {
+    while (written_ % 8 != 0) u8(0);
+  }
+  void raw(const uint8_t* data, size_t n) {
+    if (n == 0) return;
+    if (buf_.size() + n > 65536) {
+      flush();
+      if (n >= 65536) {
+        out_.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(n));
+        if (!out_) throw std::runtime_error("write");
+        written_ += n;
+        return;
+      }
+    }
+    buf_.insert(buf_.end(), data, data + n);
+    written_ += n;
+  }
+  void commit() {
+    flush();
+    out_.close();
+    if (!out_) throw std::runtime_error("write");
+    std::error_code ec;
+    std::filesystem::rename(tmp_, dest_, ec);
+    if (ec) throw std::runtime_error("write");
+    committed_ = true;
+  }
+
+ private:
+  void flush() {
+    if (buf_.empty()) return;
+    out_.write(reinterpret_cast<const char*>(buf_.data()), static_cast<std::streamsize>(buf_.size()));
+    if (!out_) throw std::runtime_error("write");
+    buf_.clear();
+  }
+
+  std::filesystem::path dest_;
+  std::filesystem::path tmp_;
+  std::ofstream out_;
+  std::vector<uint8_t> buf_;
+  size_t written_ = 0;
+  bool committed_ = false;
+};
+
+void write_file(const std::filesystem::path& path, const std::vector<uint8_t>& bytes) {
+  AtomicFileWriter out(path);
+  if (!bytes.empty()) out.raw(bytes.data(), bytes.size());
+  out.commit();
 }
 
 int64_t product(const std::vector<int>& shape) {
@@ -588,7 +676,7 @@ Model read_checkpoint(const std::filesystem::path& path) {
 
 void write_checkpoint(const std::filesystem::path& path, const Model& model) {
   require_config(model.config);
-  Bytes out;
+  AtomicFileWriter out(path);
   out.u32(kCheckpointMagic);
   const bool bert = !model.config.causal || model.config.type_vocab != 0;
   const bool v7 = config_v7(model.config);
@@ -668,7 +756,7 @@ void write_checkpoint(const std::filesystem::path& path, const Model& model) {
   }
   out.u32(0);
   out.u32(0);
-  write_file(path, out.bytes());
+  out.commit();
 }
 
 void gguf_string(Bytes& out, const std::string& value) {
@@ -2766,7 +2854,7 @@ void write_kept_ids(const PublicGguf& view, const uint8_t* data, size_t size, co
     tokenizer += "\",\"single_word\":false,\"lstrip\":false,\"rstrip\":false,\"normalized\":false,\"special\":";
     tokenizer += types[i] == 3 ? "true}" : "false}";
   }
-  tokenizer += "],\"normalizer\":null,\"pre_tokenizer\":{\"type\":\"Sequence\",\"pretokenizers\":[";
+  tokenizer += "],\"normalizer\":{\"type\":\"NFC\"},\"pre_tokenizer\":{\"type\":\"Sequence\",\"pretokenizers\":[";
   tokenizer += "{\"type\":\"Split\",\"pattern\":{\"Regex\":\"";
   tokenizer += json_escape(regex);
   tokenizer += "\"},\"behavior\":\"Isolated\",\"invert\":false},";
@@ -2853,12 +2941,13 @@ void convert_from_public(const std::filesystem::path& gguf_path, const std::file
   const auto tokens = view.strs.find("tokenizer.ggml.tokens");
   const auto merges = view.strs.find("tokenizer.ggml.merges");
   if (tokens == view.strs.end() || merges == view.strs.end()) throw std::runtime_error("tokenizer");
+  if (tokens->second.size() < 3) throw std::runtime_error("tokenizer");
   const int pad = static_cast<int>(optional_u32_key(view, "tokenizer.ggml.padding_token_id",
-                                                   tokens->second.empty() ? 0 : static_cast<uint32_t>(tokens->second.size() - 3)));
+                                                   static_cast<uint32_t>(tokens->second.size() - 3)));
   const int bos = static_cast<int>(optional_u32_key(view, "tokenizer.ggml.bos_token_id",
-                                                   tokens->second.empty() ? 0 : static_cast<uint32_t>(tokens->second.size() - 2)));
+                                                   static_cast<uint32_t>(tokens->second.size() - 2)));
   const int eos = static_cast<int>(optional_u32_key(view, "tokenizer.ggml.eos_token_id",
-                                                   tokens->second.empty() ? 0 : static_cast<uint32_t>(tokens->second.size() - 1)));
+                                                   static_cast<uint32_t>(tokens->second.size() - 1)));
   const BpePairs bpe = convert_gpt2_bpe(tokens->second, merges->second, pad, bos, eos);
   Model model = public_to_nnllm(view, mapped.data(), mapped.size(), &bpe, context, -1);
   std::filesystem::create_directories(out_dir);

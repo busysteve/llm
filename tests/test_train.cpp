@@ -144,6 +144,16 @@ void check_schedule() {
   CHECK(mid < cfg.learning_rate);
   CHECK(mid >= cfg.min_lr);
   CHECK(llm::learning_rate_at(cfg, cfg.max_steps) == cfg.min_lr);
+  CHECK(llm::learning_rate_at(cfg, 0) == 0.f);
+  CHECK(llm::learning_rate_at(cfg, cfg.max_steps + 5) == cfg.min_lr);
+
+  llm::TrainConfig one;
+  one.learning_rate = 3e-4f;
+  one.min_lr = 3e-5f;
+  one.warmup_steps = 0;
+  one.max_steps = 1;
+  CHECK(llm::learning_rate_at(one, 1) == one.learning_rate);
+  CHECK(llm::learning_rate_at(one, 0) == one.learning_rate);
 }
 
 void check_fit(nn::Context& ctx) {

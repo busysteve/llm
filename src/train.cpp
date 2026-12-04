@@ -52,7 +52,9 @@ void validate(const TrainConfig& cfg) {
   if (!std::isfinite(cfg.learning_rate) || cfg.learning_rate < 0.f) {
     throw std::invalid_argument("learning_rate");
   }
-  if (!std::isfinite(cfg.min_lr) || cfg.min_lr < 0.f) throw std::invalid_argument("min_lr");
+  if (!std::isfinite(cfg.min_lr) || cfg.min_lr < 0.f || cfg.min_lr > cfg.learning_rate) {
+    throw std::invalid_argument("min_lr");
+  }
   require_positive(cfg.batch_size, "batch_size");
   require_positive(cfg.seq_len, "seq_len");
   require_positive(cfg.max_steps, "max_steps");
@@ -169,13 +171,15 @@ float mean_loss(TextDataset& data, nn::Context& ctx, nn::Transformer& model, con
 }  // namespace
 
 float learning_rate_at(const TrainConfig& cfg, int step) {
+  if (step < 1) return cfg.warmup_steps > 0 ? 0.f : cfg.learning_rate;
   if (cfg.warmup_steps > 0 && step <= cfg.warmup_steps) {
     // Endpoints are exact. lr * n / n and cos(pi) do not round-trip in float.
     if (step == cfg.warmup_steps) return cfg.learning_rate;
     return cfg.learning_rate * static_cast<float>(step) / static_cast<float>(cfg.warmup_steps);
   }
   if (cfg.max_steps > cfg.warmup_steps) {
-    if (step == cfg.max_steps) return cfg.min_lr;
+    if (cfg.warmup_steps == 0 && cfg.max_steps == 1) return cfg.learning_rate;
+    if (step >= cfg.max_steps) return cfg.min_lr;
     const float progress = static_cast<float>(step - cfg.warmup_steps) /
                            static_cast<float>(cfg.max_steps - cfg.warmup_steps);
     const float cosine = std::cos(kPi * progress);
@@ -306,7 +310,12 @@ int Trainer::fit(TextDataset& train, TextDataset* valid, std::mt19937& rng) {
 
   if (have_best) {
     // Moments are restored with the weights so a resumed AdamW matches that step.
-    restore_best(best, *ctx_, *model_, *opt_);
+    if (best.step != last_step) {
+      restore_best(best, *ctx_, *model_, *opt_);
+    } else {
+      model_->zero_grad();
+      model_->train();
+    }
     if (!cfg_.checkpoint_path.empty()) model_->save(cfg_.checkpoint_path, opt_);
     log_line("early_stop step %d best_step %d best_eval_ce %.6f\n", last_step, best.step,
              best.eval_ce);

@@ -1,4 +1,5 @@
 #include "llm/chatml.hpp"
+#include "llm/chat_template.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -71,9 +72,36 @@ void run_chatml_tests() {
   CHECK(llm::cut_chatml_reply("The keeper.\n<|im_start|>user\nnext") == "The keeper.");
   CHECK(llm::cut_chatml_reply("hello") == "hello");
 
+  // Blank lines inside a turn belong to that turn; blank lines outside turns split documents.
+  const std::string multipara =
+      "\xEF\xBB\xBF"
+      "<|im_start|>user\nPara 1.\n\nPara 2.<|im_end|>\n"
+      "<|im_start|>assistant\nReply 1.\n\nReply 2.<|im_end|>\n"
+      "\n"
+      "<|im_start|>user\nSecond?<|im_end|>\n"
+      "<|im_start|>assistant\nYes.<|im_end|>\n";
+  const llm::ChatMLCorpus mp = llm::parse_chatml(multipara);
+  CHECK(mp.documents.size() == 2);
+  CHECK(mp.documents[0].turns[0].content == "Para 1.\n\nPara 2.");
+  CHECK(mp.documents[0].turns[1].content == "Reply 1.\n\nReply 2.");
+  CHECK(mp.documents[1].turns[0].content == "Second?");
+
+  // Chat template helpers: cut at offset 0 and insert missing Dialogue space.
+  CHECK(llm::chat_cut_reply("<|im_start|>user\nhi", llm::ChatWrap::Qwen).empty());
+  CHECK(llm::chat_cut_reply("hi\n<|im_start|>user", llm::ChatWrap::Qwen) == "hi");
+  CHECK(llm::chat_completed_turn("Hi?", "Hello.", llm::ChatWrap::Dialogue) ==
+        "User: Hi?\nAssistant: Hello.\n");
+  CHECK(llm::chat_completed_turn("Hi?", " Hello.", llm::ChatWrap::Dialogue) ==
+        "User: Hi?\nAssistant: Hello.\n");
+
   check_runtime([] { llm::parse_chatml(""); }, "chatml");
   check_runtime([] { llm::parse_chatml("The keeper rings the bell.\n"); }, "chatml");
   check_runtime([] { llm::parse_chatml("<|im_start|>user\nWho?"); }, "chatml");
+  check_runtime(
+      [] {
+        llm::parse_chatml("<|im_start|>user\nUnclosed\n<|im_start|>assistant\nHi.<|im_end|>\n");
+      },
+      "chatml");
   check_runtime([] { llm::parse_chatml("<|im_start|>tool\nHi.<|im_end|>\n"); }, "chatml");
   check_runtime([] { llm::parse_chatml("<|im_start|>assistant\nHi.<|im_end|>\n"); }, "chatml");
   check_runtime([] { llm::chatml_prompt(""); }, "chatml");

@@ -677,12 +677,14 @@ std::unique_ptr<HfTokenizer> HfTokenizer::load(const std::filesystem::path& dir)
     if (id < 0) fail();
     if (static_cast<size_t>(id) >= tok->id_to_token_.size()) {
       tok->id_to_token_.resize(static_cast<size_t>(id) + 1);
+      tok->is_added_.resize(static_cast<size_t>(id) + 1, 0);
     }
     if (!tok->id_to_token_[static_cast<size_t>(id)].empty() &&
         tok->id_to_token_[static_cast<size_t>(id)] != text && !override_piece) {
       fail();
     }
     tok->id_to_token_[static_cast<size_t>(id)] = text;
+    if (override_piece) tok->is_added_[static_cast<size_t>(id)] = 1;
     tok->vocab_[text] = id;
     if (id >= tok->vocab_size_) tok->vocab_size_ = id + 1;
   };
@@ -709,9 +711,34 @@ std::unique_ptr<HfTokenizer> HfTokenizer::load(const std::filesystem::path& dir)
   std::stable_sort(tok->added_.begin(), tok->added_.end(), [](const Added& a, const Added& b) {
     return a.content.size() > b.content.size();
   });
+  for (size_t idx = 0; idx < tok->added_.size(); ++idx) {
+    const Added& row = tok->added_[idx];
+    if (row.lstrip) {
+      tok->has_lstrip_ = true;
+    } else {
+      tok->added_by_byte_[static_cast<unsigned char>(row.content[0])].push_back(idx);
+    }
+  }
+
+  std::unordered_map<std::string, int32_t> sym_table;
+  sym_table.reserve(tok->vocab_.size() + 256);
+  tok->sym_to_vocab_.reserve(tok->vocab_.size() + 256);
+  auto intern_sym = [&](const std::string& text) -> int32_t {
+    const auto it = sym_table.find(text);
+    if (it != sym_table.end()) return it->second;
+    const int32_t sym = static_cast<int32_t>(tok->sym_to_vocab_.size());
+    sym_table.emplace(text, sym);
+    const auto vit = tok->vocab_.find(text);
+    tok->sym_to_vocab_.push_back(vit == tok->vocab_.end() ? -1 : vit->second);
+    return sym;
+  };
+  for (int b = 0; b < 256; ++b) {
+    tok->byte_syms_[b] = intern_sym(byte_symbol(static_cast<unsigned char>(b)));
+  }
 
   const Json& merges = need_key(model, "merges");
   if (merges.type != Json::Type::Array) fail();
+  tok->merge_id_rank_.reserve(merges.arr.size());
   for (size_t rank = 0; rank < merges.arr.size(); ++rank) {
     const Json& row = merges.arr[rank];
     std::string left;
@@ -728,7 +755,12 @@ std::unique_ptr<HfTokenizer> HfTokenizer::load(const std::filesystem::path& dir)
       fail();
     }
     if (left.empty() || right.empty()) fail();
-    tok->merge_rank_.emplace(std::make_pair(left, right), static_cast<int>(rank));
+    const int32_t left_sym = intern_sym(left);
+    const int32_t right_sym = intern_sym(right);
+    const int32_t merged_sym = intern_sym(left + right);
+    const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(left_sym)) << 32) |
+                         static_cast<uint32_t>(right_sym);
+    tok->merge_id_rank_.emplace(key, MergeTarget{static_cast<int>(rank), merged_sym});
   }
 
   const Json& pre = need_key(root, "pre_tokenizer");
@@ -829,7 +861,7 @@ std::vector<int32_t> HfTokenizer::stop_ids() const {
 void HfTokenizer::save(const std::filesystem::path&) const { fail(); }
 
 std::optional<HfTokenizer::Hit> HfTokenizer::match_special(std::string_view text, size_t at) const {
-  for (const Added& tok : added_) {
+  auto try_one = [&](const Added& tok) -> std::optional<Hit> {
     size_t content_at = at;
     if (tok.lstrip) {
       size_t j = at;
@@ -841,8 +873,8 @@ std::optional<HfTokenizer::Hit> HfTokenizer::match_special(std::string_view text
       }
       content_at = j;
     }
-    if (content_at + tok.content.size() > text.size()) continue;
-    if (text.compare(content_at, tok.content.size(), tok.content) != 0) continue;
+    if (content_at + tok.content.size() > text.size()) return std::nullopt;
+    if (text.compare(content_at, tok.content.size(), tok.content) != 0) return std::nullopt;
     size_t end = content_at + tok.content.size();
     if (tok.rstrip) {
       while (end < text.size()) {
@@ -855,66 +887,77 @@ std::optional<HfTokenizer::Hit> HfTokenizer::match_special(std::string_view text
     if (tok.single_word) {
       auto cp_before = [&]() -> uint32_t {
         if (at == 0) return 0;
-        size_t k = at;
-        while (k > 0 && (static_cast<unsigned char>(text[k - 1]) & 0xC0) == 0x80) --k;
-        if (k == 0 && (static_cast<unsigned char>(text[0]) & 0xC0) == 0x80) return static_cast<unsigned char>(text[at - 1]);
+        size_t k = at - 1;
+        while (k > 0 && (static_cast<unsigned char>(text[k]) & 0xC0) == 0x80) --k;
         uint32_t cp = 0;
         size_t len = 0;
-        if (!decode_utf8(text, k == at ? at - 1 : k, cp, len)) return static_cast<unsigned char>(text[k]);
+        if (!decode_utf8(text, k, cp, len) || k + len != at) return static_cast<unsigned char>(text[at - 1]);
         return cp;
       };
-      if (at > 0 && is_word(cp_before())) continue;
+      if (at > 0 && is_word(cp_before())) return std::nullopt;
       uint32_t after = 0;
       size_t after_len = 0;
       if (end < text.size()) {
         if (!decode_utf8(text, end, after, after_len)) after = static_cast<unsigned char>(text[end]);
-        if (is_word(after)) continue;
+        if (is_word(after)) return std::nullopt;
       }
     }
     return Hit{tok.id, end};
+  };
+
+  if (has_lstrip_) {
+    for (const Added& tok : added_) {
+      if (const std::optional<Hit> hit = try_one(tok)) return hit;
+    }
+    return std::nullopt;
+  }
+  const auto& bucket = added_by_byte_[static_cast<unsigned char>(text[at])];
+  for (size_t idx : bucket) {
+    if (const std::optional<Hit> hit = try_one(added_[idx])) return hit;
   }
   return std::nullopt;
 }
 
 std::vector<int32_t> HfTokenizer::bpe_piece(std::string_view piece) const {
-  std::vector<std::string> symbols;
-  symbols.reserve(piece.size());
-  for (unsigned char byte : piece) symbols.push_back(byte_symbol(byte));
-  if (!ignore_merges_) {
-    while (symbols.size() >= 2) {
-      int best = std::numeric_limits<int>::max();
-      std::string left;
-      std::string right;
-      for (size_t i = 0; i + 1 < symbols.size(); ++i) {
-        const auto it = merge_rank_.find(std::make_pair(symbols[i], symbols[i + 1]));
-        if (it == merge_rank_.end() || it->second >= best) continue;
-        best = it->second;
-        left = symbols[i];
-        right = symbols[i + 1];
+  std::vector<int32_t> syms;
+  syms.reserve(piece.size());
+  for (unsigned char byte : piece) syms.push_back(byte_syms_[byte]);
+  if (!ignore_merges_ && syms.size() >= 2) {
+    auto pack = [](int32_t left, int32_t right) {
+      return (static_cast<uint64_t>(static_cast<uint32_t>(left)) << 32) | static_cast<uint32_t>(right);
+    };
+    while (syms.size() >= 2) {
+      int best_rank = std::numeric_limits<int>::max();
+      int32_t best_left = -1;
+      int32_t best_right = -1;
+      int32_t best_merged = -1;
+      for (size_t i = 0; i + 1 < syms.size(); ++i) {
+        const auto it = merge_id_rank_.find(pack(syms[i], syms[i + 1]));
+        if (it == merge_id_rank_.end() || it->second.rank >= best_rank) continue;
+        best_rank = it->second.rank;
+        best_left = syms[i];
+        best_right = syms[i + 1];
+        best_merged = it->second.merged_sym;
       }
-      if (left.empty()) break;
-      std::vector<std::string> merged;
-      merged.reserve(symbols.size() - 1);
-      for (size_t i = 0; i < symbols.size();) {
-        if (i + 1 < symbols.size() && symbols[i] == left && symbols[i + 1] == right) {
-          merged.push_back(left + right);
+      if (best_merged < 0) break;
+      size_t write = 0;
+      for (size_t i = 0; i < syms.size();) {
+        if (i + 1 < syms.size() && syms[i] == best_left && syms[i + 1] == best_right) {
+          syms[write++] = best_merged;
           i += 2;
         } else {
-          merged.push_back(std::move(symbols[i]));
-          ++i;
+          syms[write++] = syms[i++];
         }
       }
-      symbols = std::move(merged);
+      syms.resize(write);
     }
   }
-  std::vector<int32_t> ids;
-  ids.reserve(symbols.size());
-  for (const std::string& symbol : symbols) {
-    const auto it = vocab_.find(symbol);
-    if (it == vocab_.end()) fail();
-    ids.push_back(it->second);
+  for (int32_t& sym : syms) {
+    const int32_t id = sym_to_vocab_[static_cast<size_t>(sym)];
+    if (id < 0) fail();
+    sym = id;
   }
-  return ids;
+  return syms;
 }
 
 void HfTokenizer::encode_gap(std::string_view gap, std::vector<int32_t>& ids) const {
@@ -993,6 +1036,11 @@ std::string HfTokenizer::decode(const std::vector<int32_t>& ids) const {
     if (id < 0 || static_cast<size_t>(id) >= id_to_token_.size()) throw std::invalid_argument("id");
     const std::string& token = id_to_token_[static_cast<size_t>(id)];
     if (token.empty()) throw std::invalid_argument("id");
+    if (is_added_[static_cast<size_t>(id)]) {
+      flush();
+      out += token;
+      continue;
+    }
     std::string piece;
     bool mapped = true;
     size_t i = 0;

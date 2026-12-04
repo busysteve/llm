@@ -562,8 +562,11 @@ void import_snapshot(const std::filesystem::path& model_dir, const std::filesyst
   const Json cfg = parse_json(read_text(model_dir / "config.json"));
   if (cfg.kind != Json::Kind::Object) throw std::runtime_error("json");
   ModelConfig config = read_config(cfg, context);
-  const char* required = (config.qwen3 || config.qwen2) ? "tokenizer.json" : "tokenizer.model";
-  if (!std::filesystem::is_regular_file(model_dir / required)) throw std::runtime_error("tokenizer");
+  const bool has_tokenizer = (config.qwen3 || config.qwen2)
+                                 ? std::filesystem::is_regular_file(model_dir / "tokenizer.json")
+                                 : (std::filesystem::is_regular_file(model_dir / "tokenizer.json") ||
+                                    std::filesystem::is_regular_file(model_dir / "tokenizer.model"));
+  if (!has_tokenizer) throw std::runtime_error("tokenizer");
 
   Bundle bundle(model_dir);
   const Json* attention_bias = cfg.find("attention_bias");
@@ -1117,6 +1120,14 @@ int self_test() {
   expect(llama_loaded.tensors.at("final_ln.weight") == std::vector<float>(8, 1.f), "self-test llama f16");
   expect(std::filesystem::is_regular_file(llama_out / "tokenizer.model"), "self-test llama tokenizer");
 
+  // Llama 3 snapshots ship tokenizer.json without tokenizer.model.
+  std::filesystem::remove(llama / "tokenizer.model");
+  write_text(llama / "tokenizer.json", "{}");
+  const std::filesystem::path llama3_out = root / "llama3-out";
+  import_snapshot(llama, llama3_out, std::nullopt);
+  expect(std::filesystem::is_regular_file(llama3_out / "tokenizer.json"), "self-test llama3 tokenizer");
+  expect(!std::filesystem::exists(llama3_out / "tokenizer.model"), "self-test llama3 no spm");
+
   const std::filesystem::path qwen2 = root / "qwen2";
   std::filesystem::create_directories(qwen2);
   write_text(qwen2 / "config.json",
@@ -1257,9 +1268,9 @@ void usage() {
       "float32. A tied token table is copied onto lm_head. The checkpoint\n"
       "records tie_embeddings as false.\n"
       "\n"
-      "qwen3 and qwen2 require tokenizer.json. llama requires tokenizer.model.\n"
-      "Those files are copied. chat loads tokenizer.json when tokenizer.bpe is\n"
-      "not in the output directory.\n"
+      "qwen3 and qwen2 require tokenizer.json. llama requires tokenizer.json or\n"
+      "tokenizer.model. Those files are copied. chat loads tokenizer.json when\n"
+      "tokenizer.bpe is not in the output directory.\n"
       "--context N sets max_seq_len. The default is max_position_embeddings.\n"
       "\n"
       "Llama 3 rope scaling, Mistral, GPT-2, BERT, MoE, and any other dtype\n"

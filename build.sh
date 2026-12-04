@@ -36,12 +36,12 @@ case "$backend" in
     nn_source="$(CDPATH= cd ../nnAGX && pwd)"
     ;;
   "")
-    if [ -z "$nn_source" ]; then
-      if [ -f ../nnCL/src/kernels.cl ] && ! command -v nvcc >/dev/null 2>&1; then
-        nn_source="$(CDPATH= cd ../nnCL && pwd)"
-      else
-        nn_source="$(CDPATH= cd ../nnCUDA && pwd)"
-      fi
+    if [ -n "$nn_source" ]; then
+      nn_source="$(CDPATH= cd "$nn_source" && pwd)"
+    elif [ -f ../nnCL/src/kernels.cl ] && ! command -v nvcc >/dev/null 2>&1; then
+      nn_source="$(CDPATH= cd ../nnCL && pwd)"
+    else
+      nn_source="$(CDPATH= cd ../nnCUDA && pwd)"
     fi
     ;;
   *)
@@ -114,13 +114,19 @@ else
   if [ -z "$host_cxx" ]; then
     host_cxx="$(command -v c++ || command -v g++ || true)"
   fi
-  major=""
-  if [ -n "$host_cxx" ]; then
-    major="$("$host_cxx" -dumpversion 2>/dev/null | cut -d. -f1)"
+  if [ -z "$host_cxx" ]; then
+    echo "llm: no C++ compiler was found. Set CXX or install g++." >&2
+    exit 1
   fi
-  if [ -n "$major" ] && [ "$major" -gt 15 ] && command -v g++-15 >/dev/null 2>&1; then
-    echo "llm host compiler: g++-15 (GCC $major is newer than this CUDA build allows)" >&2
-    host_cxx="$(command -v g++-15)"
+  if "$host_cxx" --version 2>/dev/null | grep -qiE 'gcc|g\+\+|free software foundation'; then
+    major="$("$host_cxx" -dumpversion 2>/dev/null | cut -d. -f1 || true)"
+    case "$major" in
+      ''|*[!0-9]*) major="" ;;
+    esac
+    if [ -n "$major" ] && [ "$major" -gt 15 ] && command -v g++-15 >/dev/null 2>&1; then
+      echo "llm host compiler: g++-15 (GCC $major is newer than this CUDA build allows)" >&2
+      host_cxx="$(command -v g++-15)"
+    fi
   fi
   if [ -n "$host_cxx" ] && [ -f build/CMakeCache.txt ]; then
     cached="$(sed -n 's/^CMAKE_CXX_COMPILER:FILEPATH=//p' build/CMakeCache.txt)"

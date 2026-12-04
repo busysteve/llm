@@ -6,6 +6,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <exception>
@@ -208,37 +209,6 @@ class RangePool {
   std::exception_ptr error_;
 };
 
-void run_parallel(unsigned n_threads, size_t n_items,
-                  const std::function<void(unsigned, size_t, size_t)>& fn) {
-  if (n_items == 0) return;
-  unsigned n = n_threads < 1 ? 1u : n_threads;
-  if (static_cast<size_t>(n) > n_items) n = static_cast<unsigned>(n_items);
-  if (n == 1) {
-    fn(0, 0, n_items);
-    return;
-  }
-  std::mutex mu;
-  std::exception_ptr error;
-  auto wrap = [&](unsigned index) {
-    size_t begin = 0;
-    size_t end = 0;
-    split_range(index, n, n_items, begin, end);
-    if (begin >= end) return;
-    try {
-      fn(index, begin, end);
-    } catch (...) {
-      std::lock_guard<std::mutex> guard(mu);
-      if (!error) error = std::current_exception();
-    }
-  };
-  std::vector<std::thread> workers;
-  workers.reserve(n - 1);
-  for (unsigned t = 1; t < n; ++t) workers.emplace_back(wrap, t);
-  wrap(0);
-  for (std::thread& worker : workers) worker.join();
-  if (error) std::rethrow_exception(error);
-}
-
 void append_u32(std::vector<uint8_t>& out, uint32_t value) {
   out.push_back(static_cast<uint8_t>(value));
   out.push_back(static_cast<uint8_t>(value >> 8));
@@ -285,7 +255,10 @@ void write_all(int fd, const uint8_t* data, size_t n) {
 
 // Rename publishes a complete file. A crash mid-write leaves only the .tmp.
 void write_atomic(const std::filesystem::path& path, const std::vector<uint8_t>& bytes) {
-  const std::filesystem::path tmp = path.string() + ".tmp";
+  static std::atomic<uint64_t> seq{0};
+  const uint64_t tag = seq.fetch_add(1, std::memory_order_relaxed);
+  const std::filesystem::path tmp =
+      path.string() + ".tmp." + std::to_string(static_cast<long long>(::getpid())) + "." + std::to_string(tag);
   int fd = ::open(tmp.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0644);
   if (fd < 0) throw std::runtime_error(std::string("tokenizer write: ") + std::strerror(errno));
   try {
@@ -609,6 +582,7 @@ void BpeTokenizer::encode_chunks(
     const std::function<void(const std::vector<int32_t>&)>& emit) const {
   constexpr size_t kWorkersPerBatch = 8;
   const unsigned workers = choose_thread_count(0, kWorkersPerBatch);
+  RangePool pool(workers);
   std::vector<std::string_view> ranges;
   ranges.reserve(workers);
   std::vector<std::vector<int32_t>> parts(workers);
@@ -623,7 +597,7 @@ void BpeTokenizer::encode_chunks(
       ranges.push_back(text.substr(0, end));
       text.remove_prefix(end);
     }
-    run_parallel(workers, ranges.size(), [&](unsigned, size_t begin, size_t end) {
+    pool.for_ranges(ranges.size(), [&](unsigned, size_t begin, size_t end) {
       for (size_t i = begin; i < end; ++i) encode_range(ranges[i], parts[i]);
     });
     for (size_t i = 0; i < ranges.size(); ++i) {

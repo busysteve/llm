@@ -4,11 +4,14 @@
 
 #include "nn/transformer.hpp"
 
+#include <cerrno>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
+#include <limits>
 #include <optional>
 #include <random>
 #include <stdexcept>
@@ -91,16 +94,23 @@ std::string need(int& i, int argc, char** argv) {
 int need_int(int& i, int argc, char** argv) {
   const std::string text = need(i, argc, argv);
   char* end = nullptr;
+  errno = 0;
   const long value = std::strtol(text.c_str(), &end, 10);
-  if (end == text.c_str() || *end != '\0') throw std::runtime_error(argv[i - 1]);
+  if (errno == ERANGE || end == text.c_str() || *end != '\0' ||
+      value < std::numeric_limits<int>::min() || value > std::numeric_limits<int>::max()) {
+    throw std::runtime_error(argv[i - 1]);
+  }
   return static_cast<int>(value);
 }
 
 float need_float(int& i, int argc, char** argv) {
   const std::string text = need(i, argc, argv);
   char* end = nullptr;
+  errno = 0;
   const float value = std::strtof(text.c_str(), &end);
-  if (end == text.c_str() || *end != '\0') throw std::runtime_error(argv[i - 1]);
+  if (errno == ERANGE || end == text.c_str() || *end != '\0' || !std::isfinite(value)) {
+    throw std::runtime_error(argv[i - 1]);
+  }
   return value;
 }
 
@@ -143,6 +153,11 @@ Options parse(int argc, char** argv) {
     throw std::runtime_error("model");
   }
   if (opt.thinking && opt.wrap != llm::ChatWrap::Qwen3) throw std::runtime_error("thinking requires --template qwen3");
+  if (opt.max_new_tokens < 1) throw std::runtime_error("max_new_tokens");
+  if (opt.temperature < 0.f) throw std::runtime_error("temperature");
+  if (opt.top_k < 0) throw std::runtime_error("top_k");
+  if (!(opt.top_p > 0.f && opt.top_p <= 1.f)) throw std::runtime_error("top_p");
+  if (!(opt.repetition_penalty > 0.f)) throw std::runtime_error("repetition_penalty");
   return opt;
 }
 
@@ -225,7 +240,7 @@ int main(int argc, char** argv) {
     cfg.repetition_penalty = opt.repetition_penalty;
     cfg.eos_id = tok->eos_id();
     cfg.stop_ids = tok->stop_ids();
-    if (opt.wrap == llm::ChatWrap::Qwen25 || opt.wrap == llm::ChatWrap::Qwen3) {
+    if (llm::chat_uses_chatml(opt.wrap)) {
       cfg.encode_options = llm::EncodeOptions{};
     }
     const bool thinking = opt.thinking.value_or(true);

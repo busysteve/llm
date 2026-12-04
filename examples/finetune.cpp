@@ -9,11 +9,15 @@
 #include "nn/transformer.hpp"
 
 #include <cctype>
+#include <cerrno>
+#include <cmath>
+#include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <optional>
 #include <random>
 #include <stdexcept>
@@ -47,6 +51,31 @@ struct Options {
   int seed = 1;
   std::string prompt;
   bool chatml = false;
+};
+
+volatile std::sig_atomic_t g_stop = 0;
+
+void on_stop(int sig) {
+  if (g_stop != 0) {
+    std::signal(sig, SIG_DFL);
+    std::raise(sig);
+    return;
+  }
+  g_stop = 1;
+}
+
+struct StopGuard {
+  StopGuard() {
+    g_stop = 0;
+    std::signal(SIGINT, on_stop);
+    std::signal(SIGTERM, on_stop);
+  }
+  ~StopGuard() {
+    std::signal(SIGINT, SIG_DFL);
+    std::signal(SIGTERM, SIG_DFL);
+  }
+  StopGuard(const StopGuard&) = delete;
+  StopGuard& operator=(const StopGuard&) = delete;
 };
 
 void usage() {
@@ -104,16 +133,23 @@ std::string need(int& i, int argc, char** argv) {
 int need_int(int& i, int argc, char** argv) {
   const std::string text = need(i, argc, argv);
   char* end = nullptr;
+  errno = 0;
   const long value = std::strtol(text.c_str(), &end, 10);
-  if (end == text.c_str() || *end != '\0') throw std::runtime_error(argv[i - 1]);
+  if (errno == ERANGE || end == text.c_str() || *end != '\0' ||
+      value < std::numeric_limits<int>::min() || value > std::numeric_limits<int>::max()) {
+    throw std::runtime_error(argv[i - 1]);
+  }
   return static_cast<int>(value);
 }
 
 float need_float(int& i, int argc, char** argv) {
   const std::string text = need(i, argc, argv);
   char* end = nullptr;
+  errno = 0;
   const float value = std::strtof(text.c_str(), &end);
-  if (end == text.c_str() || *end != '\0') throw std::runtime_error(argv[i - 1]);
+  if (errno == ERANGE || end == text.c_str() || *end != '\0' || !std::isfinite(value)) {
+    throw std::runtime_error(argv[i - 1]);
+  }
   return value;
 }
 
@@ -167,6 +203,18 @@ Options parse(int argc, char** argv) {
   if (!opt.tokenizer_dir.empty() && !opt.qwen_tokenizer) {
     throw std::runtime_error("--tokenizer-dir requires --tokenizer qwen2.5");
   }
+  if (opt.seq_len < 1) throw std::runtime_error("seq_len");
+  if (opt.batch < 1) throw std::runtime_error("batch");
+  if (opt.steps < 1) throw std::runtime_error("steps");
+  if (opt.accum < 1) throw std::runtime_error("accum");
+  if (opt.warmup < 0) throw std::runtime_error("warmup");
+  if (opt.log_every < 0) throw std::runtime_error("log_every");
+  if (opt.lr < 0.f) throw std::runtime_error("lr");
+  if (opt.wd < 0.f) throw std::runtime_error("wd");
+  if (opt.max_new_tokens < 1) throw std::runtime_error("max_new_tokens");
+  if (opt.temperature < 0.f) throw std::runtime_error("temperature");
+  if (opt.top_k < 0) throw std::runtime_error("top_k");
+  if (!(opt.top_p > 0.f && opt.top_p <= 1.f)) throw std::runtime_error("top_p");
   return opt;
 }
 
@@ -236,10 +284,11 @@ int main(int argc, char** argv) {
     if (!std::filesystem::is_regular_file(from_model)) {
       throw std::runtime_error("from");
     }
-    std::filesystem::create_directories(opt.out);
-    if (std::filesystem::weakly_canonical(opt.from) == std::filesystem::weakly_canonical(opt.out)) {
+    if (std::filesystem::weakly_canonical(std::filesystem::absolute(opt.from)) ==
+        std::filesystem::weakly_canonical(std::filesystem::absolute(opt.out))) {
       throw std::runtime_error("out");
     }
+    std::filesystem::create_directories(opt.out);
 
     const std::vector<std::filesystem::path> paths = read_list(opt.files);
     const std::filesystem::path tokenizer_source = opt.tokenizer_dir.empty() ? opt.from : opt.tokenizer_dir;
@@ -290,6 +339,7 @@ int main(int argc, char** argv) {
     const std::filesystem::path meta_path = opt.out / "tokens.meta";
 
     bool encoder = false;
+    bool stopped = false;
     {
       nn::Context ctx;
       nn::Transformer::Loaded loaded = nn::Transformer::load(
@@ -321,6 +371,13 @@ int main(int argc, char** argv) {
       ids.clear();
       ids.shrink_to_fit();
       llm::TextDataset data(bin_path, meta_path, tok->eos_id());
+      const int64_t usable = data.usable_starts(opt.seq_len);
+      const size_t skipped = data.skipped_documents(opt.seq_len);
+      if (skipped > 0) {
+        std::fprintf(stderr, "warning: skipped %zu document(s) shorter than seq_len+1 (%d)\n",
+                     skipped, opt.seq_len + 1);
+      }
+      if (usable < 1) throw std::runtime_error("short corpus");
 
       llm::TrainConfig cfg;
       cfg.learning_rate = opt.lr;
@@ -335,17 +392,23 @@ int main(int argc, char** argv) {
       cfg.eval_every = 0;
       cfg.ckpt_every = opt.steps >= 100 ? 100 : 0;
       cfg.checkpoint_path = model_path;
+      cfg.stop_flag = &g_stop;
       if (encoder) {
         cfg.masked_lm = true;
         cfg.mask_token = tok->pad_id();
       }
 
+      StopGuard guard;
       std::mt19937 rng(static_cast<uint32_t>(opt.seed));
       llm::Trainer trainer(ctx, loaded.model, *optimizer, cfg);
-      trainer.fit(data, nullptr, rng);
-      loaded.model.save(model_path, optimizer);
+      const int last_step = trainer.fit(data, nullptr, rng);
+      const bool already_saved =
+          g_stop != 0 || (cfg.ckpt_every > 0 && last_step % cfg.ckpt_every == 0);
+      if (!already_saved) loaded.model.save(model_path, optimizer);
+      stopped = g_stop != 0;
     }
     std::fprintf(stderr, "saved %s\n", model_path.string().c_str());
+    if (stopped) return 0;
 
     if (encoder) {
       std::printf("encoder: masked lm, mask token %d\n", tok->pad_id());
@@ -364,8 +427,10 @@ int main(int argc, char** argv) {
     gen.top_p = opt.top_p;
     gen.eos_id = loaded_tok->eos_id();
     gen.stop_ids = loaded_tok->stop_ids();
+    if (opt.chatml) gen.encode_options = llm::EncodeOptions{};
     std::mt19937 rng(static_cast<uint32_t>(opt.seed) + 1);
-    const std::string text = generator.generate(prompt, gen, rng);
+    std::string text = generator.generate(prompt, gen, rng);
+    if (opt.chatml) text = llm::cut_chatml_reply(std::move(text));
     std::printf("prompt: %s\ncontinuation: %s\n", prompt.c_str(), text.c_str());
     return 0;
   } catch (const std::exception& error) {

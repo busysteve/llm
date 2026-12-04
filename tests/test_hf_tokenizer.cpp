@@ -258,6 +258,23 @@ void run_hf_tokenizer_tests() {
              "}");
   const std::unique_ptr<llm::HfTokenizer> stripped = llm::HfTokenizer::load(temp / "lstrip");
   CHECK((stripped->encode(" <|end|>") == std::vector<int32_t>{9}));
+  CHECK(stripped->decode({9}) == "<|end|>");
+
+  // single_word must inspect the full UTF-8 codepoint before the match (not just the last byte).
+  write_file(temp / "single_word" / "tokenizer.json",
+             "{"
+             "\"normalizer\":null,"
+             "\"added_tokens\":[{\"id\":10,\"content\":\"tok\",\"single_word\":true,\"special\":true}],"
+             "\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false,\"use_regex\":true},"
+             "\"decoder\":{\"type\":\"ByteLevel\"},"
+             "\"model\":{\"type\":\"BPE\",\"vocab\":{"
+             "\"\\u00c3\":1,\"\\u00a9\":2,\"t\":3,\"o\":4,\"k\":5,\"\\u0120\":6"
+             "},\"merges\":[]}"
+             "}");
+  const std::unique_ptr<llm::HfTokenizer> single_word = llm::HfTokenizer::load(temp / "single_word");
+  CHECK((single_word->encode(" tok") == std::vector<int32_t>{6, 10}));
+  CHECK((single_word->encode("\xC3\xA9tok") == std::vector<int32_t>{1, 2, 3, 4, 5}));
+  CHECK(single_word->decode({1, 2, 10}) == "\xC3\xA9tok");
 
   check_runtime([&] { llm::HfTokenizer::load(temp / "missing"); }, "tokenizer");
   write_file(temp / "unigram" / "tokenizer.json", "{\"model\":{\"type\":\"Unigram\"}}");

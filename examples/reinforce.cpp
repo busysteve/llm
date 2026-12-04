@@ -5,11 +5,15 @@
 #include "nn/transformer.hpp"
 
 #include <cctype>
+#include <cerrno>
+#include <cmath>
+#include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <optional>
 #include <random>
 #include <stdexcept>
@@ -39,6 +43,31 @@ struct Options {
   int top_k = 0;
   float top_p = 1.f;
   int seed = 1;
+};
+
+volatile std::sig_atomic_t g_stop = 0;
+
+void on_stop(int sig) {
+  if (g_stop != 0) {
+    std::signal(sig, SIG_DFL);
+    std::raise(sig);
+    return;
+  }
+  g_stop = 1;
+}
+
+struct StopGuard {
+  StopGuard() {
+    g_stop = 0;
+    std::signal(SIGINT, on_stop);
+    std::signal(SIGTERM, on_stop);
+  }
+  ~StopGuard() {
+    std::signal(SIGINT, SIG_DFL);
+    std::signal(SIGTERM, SIG_DFL);
+  }
+  StopGuard(const StopGuard&) = delete;
+  StopGuard& operator=(const StopGuard&) = delete;
 };
 
 void usage() {
@@ -85,16 +114,23 @@ std::string need(int& i, int argc, char** argv) {
 int need_int(int& i, int argc, char** argv) {
   const std::string text = need(i, argc, argv);
   char* end = nullptr;
+  errno = 0;
   const long value = std::strtol(text.c_str(), &end, 10);
-  if (end == text.c_str() || *end != '\0') throw std::runtime_error(argv[i - 1]);
+  if (errno == ERANGE || end == text.c_str() || *end != '\0' ||
+      value < std::numeric_limits<int>::min() || value > std::numeric_limits<int>::max()) {
+    throw std::runtime_error(argv[i - 1]);
+  }
   return static_cast<int>(value);
 }
 
 float need_float(int& i, int argc, char** argv) {
   const std::string text = need(i, argc, argv);
   char* end = nullptr;
+  errno = 0;
   const float value = std::strtof(text.c_str(), &end);
-  if (end == text.c_str() || *end != '\0') throw std::runtime_error(argv[i - 1]);
+  if (errno == ERANGE || end == text.c_str() || *end != '\0' || !std::isfinite(value)) {
+    throw std::runtime_error(argv[i - 1]);
+  }
   return value;
 }
 
@@ -134,6 +170,18 @@ Options parse(int argc, char** argv) {
     if (opt.contains.empty()) throw std::runtime_error("contains");
     throw std::runtime_error("out");
   }
+  if (opt.steps < 1) throw std::runtime_error("steps");
+  if (opt.group < 1) throw std::runtime_error("group");
+  if (opt.batch_prompts < 1) throw std::runtime_error("batch_prompts");
+  if (opt.max_new < 1) throw std::runtime_error("max_new");
+  if (opt.warmup < 0) throw std::runtime_error("warmup");
+  if (opt.log_every < 0) throw std::runtime_error("log_every");
+  if (opt.lr < 0.f) throw std::runtime_error("lr");
+  if (opt.kl < 0.f) throw std::runtime_error("kl");
+  if (opt.wd < 0.f) throw std::runtime_error("wd");
+  if (opt.temperature < 0.f) throw std::runtime_error("temperature");
+  if (opt.top_k < 0) throw std::runtime_error("top_k");
+  if (!(opt.top_p > 0.f && opt.top_p <= 1.f)) throw std::runtime_error("top_p");
   return opt;
 }
 
@@ -167,10 +215,11 @@ int main(int argc, char** argv) {
     if (!std::filesystem::is_regular_file(from_model)) {
       throw std::runtime_error("from");
     }
-    std::filesystem::create_directories(opt.out);
-    if (std::filesystem::weakly_canonical(opt.from) == std::filesystem::weakly_canonical(opt.out)) {
+    if (std::filesystem::weakly_canonical(std::filesystem::absolute(opt.from)) ==
+        std::filesystem::weakly_canonical(std::filesystem::absolute(opt.out))) {
       throw std::runtime_error("out");
     }
+    std::filesystem::create_directories(opt.out);
 
     const std::vector<std::string> prompts = read_prompts(opt.prompts);
     const std::unique_ptr<llm::Tokenizer> tok = llm::Tokenizer::load_directory(opt.from);
@@ -210,17 +259,22 @@ int main(int argc, char** argv) {
     cfg.log_every = opt.log_every;
     cfg.ckpt_every = opt.steps >= 100 ? 100 : 0;
     cfg.checkpoint_path = model_path;
+    cfg.stop_flag = &g_stop;
 
     const std::string contains = opt.contains;
+    StopGuard guard;
     std::mt19937 rng(static_cast<uint32_t>(opt.seed));
     llm::RlTrainer trainer(ctx, policy.model, optimizer, cfg, reference);
     llm::Tokenizer::copy_directory(opt.from, opt.out);
-    trainer.fit(*tok, prompts,
-                [&](const llm::Episode& episode) {
-                  return episode.text.find(contains) != std::string_view::npos ? 1.f : 0.f;
-                },
-                rng);
-    policy.model.save(model_path, &optimizer);
+    const int last_step = trainer.fit(
+        *tok, prompts,
+        [&](const llm::Episode& episode) {
+          return episode.text.find(contains) != std::string_view::npos ? 1.f : 0.f;
+        },
+        rng);
+    const bool already_saved =
+        g_stop != 0 || (cfg.ckpt_every > 0 && last_step % cfg.ckpt_every == 0);
+    if (!already_saved) policy.model.save(model_path, &optimizer);
     std::fprintf(stderr, "saved %s\n", model_path.string().c_str());
     return 0;
   } catch (const std::exception& error) {

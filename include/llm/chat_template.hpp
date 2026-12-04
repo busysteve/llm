@@ -49,6 +49,7 @@ inline std::string chat_completed_turn(std::string_view line, std::string_view r
   text += "User: ";
   text.append(line);
   text += "\nAssistant:";
+  if (!reply.empty() && reply.front() != ' ') text.push_back(' ');
   text.append(reply);
   text.push_back('\n');
   return text;
@@ -85,11 +86,14 @@ inline std::string chat_prompt(const std::vector<ChatTurn>& turns, std::string_v
 inline std::string chat_cut_reply(std::string reply, ChatWrap wrap) {
   if (chat_uses_chatml(wrap)) {
     const size_t end_tok = reply.find("<|im_end|>");
-    const size_t next_turn = reply.find("\n<|im_start|>");
+    const size_t next_turn = reply.find("<|im_start|>");
     size_t cut = std::string::npos;
     if (end_tok != std::string::npos) cut = end_tok;
     if (next_turn != std::string::npos && (cut == std::string::npos || next_turn < cut)) cut = next_turn;
-    if (cut != std::string::npos) reply.resize(cut);
+    if (cut != std::string::npos) {
+      while (cut > 0 && (reply[cut - 1] == '\n' || reply[cut - 1] == '\r')) --cut;
+      reply.resize(cut);
+    }
     return reply;
   }
   if (wrap == ChatWrap::Dialogue) {

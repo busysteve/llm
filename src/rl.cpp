@@ -65,6 +65,7 @@ bool same_reference(const nn::TransformerConfig& policy, const nn::TransformerCo
 void validate(const RlConfig& cfg, const nn::Transformer& policy, const nn::Transformer* reference) {
   require_rate(cfg.learning_rate, "learning_rate");
   require_rate(cfg.min_lr, "min_lr");
+  if (cfg.min_lr > cfg.learning_rate) throw std::invalid_argument("min_lr");
   require_rate(cfg.kl_coef, "kl_coef");
   require_rate(cfg.grad_clip_norm, "grad_clip_norm");
   require_positive(cfg.max_steps, "max_steps");
@@ -124,12 +125,14 @@ std::vector<RowSample> sample_group(nn::Context& ctx, nn::Transformer& policy,
   std::vector<RowSample> rows(static_cast<size_t>(group));
   std::vector<char> done(static_cast<size_t>(group), 0);
   int active = group;
+  nn::IndexTensor next_ids(ctx, {group, 1});
+  std::vector<int64_t> next(static_cast<size_t>(group), int64_t{pad});
   for (int n = 0; n < max_new; ++n) {
     const std::vector<float> flat = logits->to_host();
     if (flat.size() != static_cast<size_t>(group) * static_cast<size_t>(vocab)) {
       throw std::invalid_argument("logits");
     }
-    std::vector<int64_t> next(static_cast<size_t>(group), int64_t{pad});
+    std::fill(next.begin(), next.end(), int64_t{pad});
     for (int row = 0; row < group; ++row) {
       if (done[static_cast<size_t>(row)]) continue;
       const size_t begin = static_cast<size_t>(row) * static_cast<size_t>(vocab);
@@ -145,7 +148,6 @@ std::vector<RowSample> sample_group(nn::Context& ctx, nn::Transformer& policy,
       }
     }
     if (active == 0 || n + 1 == max_new) break;
-    nn::IndexTensor next_ids(ctx, {group, 1});
     next_ids.copy_from_host(next.data(), next_ids.numel());
     ctx.synchronize();
     logits = &policy.decode_step(next_ids, state);
@@ -361,9 +363,15 @@ int RlTrainer::fit(const Tokenizer& tok, const std::vector<std::string>& prompts
     available.assign(static_cast<size_t>(vocab), 1);
     for (int32_t id : unavailable) available[id] = 0;
   }
-  if (!tok.has_token(tok.pad_id())) throw std::invalid_argument("pad_id");
   const auto stops = tok.stop_ids();
   if (stops.empty() && !tok.has_token(tok.eos_id())) throw std::invalid_argument("eos_id");
+  // Right-padding is causally masked and ignored (-100); fall back to eos/stop if pad_token is unset.
+  int32_t pad_id = tok.pad_id();
+  if (!tok.has_token(pad_id)) {
+    if (tok.has_token(tok.eos_id())) pad_id = tok.eos_id();
+    else if (!stops.empty()) pad_id = stops.front();
+    else throw std::invalid_argument("pad_id");
+  }
 
   std::vector<std::vector<int32_t>> encoded;
   encoded.reserve(prompts.size());
@@ -416,7 +424,7 @@ int RlTrainer::fit(const Tokenizer& tok, const std::vector<std::string>& prompts
       const size_t which = pick(rng);
       const std::vector<RowSample> rows =
           sample_group(*ctx_, *policy_, encoded[which], cfg_.group_size, cfg_.max_new_tokens, vocab,
-                       tok.pad_id(), gen, unavailable, rng);
+                       pad_id, gen, unavailable, rng);
 
       std::vector<float> rewards(static_cast<size_t>(cfg_.group_size));
       float micro_reward = 0.f;
@@ -441,9 +449,22 @@ int RlTrainer::fit(const Tokenizer& tok, const std::vector<std::string>& prompts
         for (size_t row = 0; row < rewards.size(); ++row) advantages[row] = rewards[row] - mean;
       }
 
+      bool any_advantage = false;
+      for (float adv : advantages) {
+        if (adv != 0.f) {
+          any_advantage = true;
+          break;
+        }
+      }
+      if (!any_advantage && cfg_.kl_coef == 0.f) {
+        reward_sum += micro_reward;
+        episodes += cfg_.group_size;
+        continue;
+      }
+
       const GroupResult group =
           score_group(*ctx_, *policy_, reference_, prompts[which], encoded[which], rows,
-                      advantages.data(), micro_reward, vocab, tok.pad_id(), cfg_.kl_coef, grad_scale,
+                      advantages.data(), micro_reward, vocab, pad_id, cfg_.kl_coef, grad_scale,
                       cfg_.abort_on_non_finite, available);
       loss_sum += group.loss;
       kl_sum += group.kl;

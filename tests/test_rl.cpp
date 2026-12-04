@@ -220,6 +220,25 @@ void check_sample_token() {
   CHECK(llm::sample_token(logits, cfg, rng, &seen, 1) == 0);
   cfg.repetition_penalty = 0.f;
   check_invalid([&] { llm::sample_token(logits, cfg, rng, &seen, 1); }, "repetition_penalty");
+
+  // Tiny temperature must not overflow to +inf and pick the last token.
+  llm::GenerateConfig tiny_t;
+  tiny_t.temperature = 1e-38f;
+  tiny_t.top_k = 0;
+  tiny_t.top_p = 1.f;
+  CHECK(llm::sample_token({1.f, 5.f, 2.f}, tiny_t, rng) == 1);
+
+  // Leading -inf must not stick as greedy argmax.
+  llm::GenerateConfig greedy;
+  greedy.temperature = 0.f;
+  CHECK(llm::sample_token({-std::numeric_limits<float>::infinity(), -10.f, -2.f}, greedy, rng) == 2);
+
+  // top_k + top_p selects only from top_k candidates.
+  llm::GenerateConfig kp;
+  kp.temperature = 1.f;
+  kp.top_k = 1;
+  kp.top_p = 0.9f;
+  CHECK(llm::sample_token({-1.f, 4.f, 0.f, 1.f}, kp, rng) == 1);
 }
 
 uint32_t read_u32(const std::filesystem::path& path) {
@@ -290,6 +309,35 @@ void check_fit(nn::Context& ctx) {
   with_kl.log_every = 0;
   llm::RlTrainer kl_trainer(ctx, model, opt, with_kl, &frozen.model);
   CHECK(kl_trainer.fit(*tok, {"hello"}, [](const llm::Episode&) { return 1.f; }, rng) == 1);
+
+  // Tokenizer without pad_id (e.g. GPT-2 / Llama-3) and zero-advantage group should succeed.
+  class NoPadTokenizer final : public llm::Tokenizer {
+   public:
+    explicit NoPadTokenizer(const llm::Tokenizer& inner) : inner_(inner) {}
+    int vocab_size() const override { return inner_.vocab_size(); }
+    int pad_id() const override { return -1; }
+    int bos_id() const override { return inner_.bos_id(); }
+    int eos_id() const override { return inner_.eos_id(); }
+    std::vector<int32_t> encode(std::string_view text, llm::EncodeOptions opt) const override {
+      return inner_.encode(text, opt);
+    }
+    std::string decode(const std::vector<int32_t>& ids) const override { return inner_.decode(ids); }
+    void save(const std::filesystem::path& path) const override { inner_.save(path); }
+
+   private:
+    const llm::Tokenizer& inner_;
+  };
+  NoPadTokenizer no_pad(*tok);
+  llm::RlConfig zero_adv = cfg;
+  zero_adv.group_size = 2;
+  zero_adv.ckpt_every = 0;
+  zero_adv.checkpoint_path.clear();
+  zero_adv.log_every = 0;
+  const std::vector<float> snap = model.parameters().front().value->to_host();
+  llm::RlTrainer no_pad_trainer(ctx, model, opt, zero_adv, nullptr);
+  CHECK(no_pad_trainer.fit(no_pad, {"hello"}, [](const llm::Episode&) { return 1.f; }, rng) == 1);
+  CHECK(same_bits(snap, model.parameters().front().value->to_host()));
+
   std::filesystem::remove_all(dir);
 }
 
