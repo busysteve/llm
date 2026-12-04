@@ -63,6 +63,9 @@ nn::TransformerConfig tiny(int vocab_size) { return make_config(vocab_size, 4, 2
 
 nn::TransformerConfig small(int vocab_size) { return make_config(vocab_size, 6, 512, 8, 1536); }
 
+// Between small and base. SwiGLU width is (8/3) * d_model, rounded up to a multiple of 256.
+nn::TransformerConfig mid(int vocab_size) { return make_config(vocab_size, 9, 640, 10, 1792); }
+
 nn::TransformerConfig base(int vocab_size) { return make_config(vocab_size, 12, 768, 12, 2048); }
 
 // Base width, deeper than base. medium and large also step up in width.
@@ -83,6 +86,12 @@ nn::TransformerConfig llama_tiny(int vocab_size) {
 
 nn::TransformerConfig llama_small(int vocab_size) {
   nn::TransformerConfig config = small(vocab_size);
+  config.positional = nn::PositionalEncoding::Rope;
+  return config;
+}
+
+nn::TransformerConfig llama_mid(int vocab_size) {
+  nn::TransformerConfig config = mid(vocab_size);
   config.positional = nn::PositionalEncoding::Rope;
   return config;
 }
@@ -121,6 +130,8 @@ nn::TransformerConfig qwen_tiny(int vocab_size) { return qwen_width(vocab_size, 
 
 nn::TransformerConfig qwen_small(int vocab_size) { return qwen_width(vocab_size, 6, 512, 8, 2, 1536); }
 
+nn::TransformerConfig qwen_mid(int vocab_size) { return qwen_width(vocab_size, 9, 640, 10, 2, 1792); }
+
 nn::TransformerConfig qwen_base(int vocab_size) { return qwen_width(vocab_size, 12, 768, 12, 4, 2048); }
 
 nn::TransformerConfig qwen_base_medium(int vocab_size) {
@@ -143,6 +154,8 @@ nn::TransformerConfig gpt2_tiny(int vocab_size) { return gpt_width(vocab_size, 4
 
 nn::TransformerConfig gpt2_small(int vocab_size) { return gpt_width(vocab_size, 6, 512, 8, 1024); }
 
+nn::TransformerConfig gpt2_mid(int vocab_size) { return gpt_width(vocab_size, 9, 640, 10, 1024); }
+
 nn::TransformerConfig gpt2_base(int vocab_size) { return gpt_width(vocab_size, 12, 768, 12, 1024); }
 
 nn::TransformerConfig gpt2_base_medium(int vocab_size) { return gpt_width(vocab_size, 18, 768, 12, 1024); }
@@ -156,6 +169,8 @@ nn::TransformerConfig gpt2_large(int vocab_size) { return gpt_width(vocab_size, 
 nn::TransformerConfig gpt3_tiny(int vocab_size) { return gpt_width(vocab_size, 4, 256, 4, 2048); }
 
 nn::TransformerConfig gpt3_small(int vocab_size) { return gpt_width(vocab_size, 6, 512, 8, 2048); }
+
+nn::TransformerConfig gpt3_mid(int vocab_size) { return gpt_width(vocab_size, 9, 640, 10, 2048); }
 
 nn::TransformerConfig gpt3_base(int vocab_size) { return gpt_width(vocab_size, 12, 768, 12, 2048); }
 
@@ -179,6 +194,8 @@ nn::TransformerConfig bert_width(int vocab_size, int layers, int d_model, int he
 nn::TransformerConfig bert_tiny(int vocab_size) { return bert_width(vocab_size, 4, 256, 4); }
 
 nn::TransformerConfig bert_small(int vocab_size) { return bert_width(vocab_size, 6, 512, 8); }
+
+nn::TransformerConfig bert_mid(int vocab_size) { return bert_width(vocab_size, 9, 640, 10); }
 
 nn::TransformerConfig bert_base(int vocab_size) { return bert_width(vocab_size, 12, 768, 12); }
 

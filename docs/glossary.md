@@ -480,7 +480,7 @@ The norm is applied to the copy of the residual stream that enters [attention](#
 
 ### Preset
 
-A function in `llm::presets` that fills a `TransformerConfig`. The widths are tiny, small, base, base-medium, base-large, medium, and large. The families are the default block, `llama-*`, `qwen-*`, `gpt2-*`, `gpt3-*`, and `bert-*`. `train_data` can replace layers, `d_model`, heads, `d_ff`, context, KV heads, and head dim on the selected preset. Dropout stays 0 and embeddings stay untied.
+A function in `llm::presets` that fills a `TransformerConfig`. The widths are tiny, small, mid, base, base-medium, base-large, medium, and large. The families are the default block, `llama-*`, `qwen-*`, `gpt2-*`, `gpt3-*`, and `bert-*`. `train_data` can replace layers, `d_model`, heads, `d_ff`, context, KV heads, and head dim on the selected preset. Dropout stays 0 and embeddings stay untied.
 
 ### Pretokenization
 

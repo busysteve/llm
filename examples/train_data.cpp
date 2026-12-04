@@ -127,16 +127,16 @@ void usage() {
       "--tokenize-only writes that tokenizer and token file and exits before\n"
       "the model. --dir or --stdin can supply the text for that tokenization.\n"
       "\n"
-      "  --preset tiny|small|base|base-medium|base-large|medium|large|\n"
-      "          llama-tiny|llama-small|llama-base|llama-base-medium|llama-base-large|\n"
+      "  --preset tiny|small|mid|base|base-medium|base-large|medium|large|\n"
+      "          llama-tiny|llama-small|llama-mid|llama-base|llama-base-medium|llama-base-large|\n"
       "          llama-medium|llama-large|\n"
-      "          qwen-tiny|qwen-small|qwen-base|qwen-base-medium|qwen-base-large|\n"
+      "          qwen-tiny|qwen-small|qwen-mid|qwen-base|qwen-base-medium|qwen-base-large|\n"
       "          qwen-medium|qwen-large|\n"
-      "          gpt2-tiny|gpt2-small|gpt2-base|gpt2-base-medium|gpt2-base-large|\n"
+      "          gpt2-tiny|gpt2-small|gpt2-mid|gpt2-base|gpt2-base-medium|gpt2-base-large|\n"
       "          gpt2-medium|gpt2-large|\n"
-      "          gpt3-tiny|gpt3-small|gpt3-base|gpt3-base-medium|gpt3-base-large|\n"
+      "          gpt3-tiny|gpt3-small|gpt3-mid|gpt3-base|gpt3-base-medium|gpt3-base-large|\n"
       "          gpt3-medium|gpt3-large|\n"
-      "          bert-tiny|bert-small|bert-base|bert-base-medium|bert-base-large|\n"
+      "          bert-tiny|bert-small|bert-mid|bert-base|bert-base-medium|bert-base-large|\n"
       "          bert-medium|bert-large\n"
       "                             default tiny\n"
       "  --layers N                 override the preset layer count\n"
@@ -204,6 +204,7 @@ void usage() {
       "pairs a merge touches, so a large vocab on long books is still the slow\n"
       "part. --vocab 1024 is a faster first run.\n"
       "tiny fits in 12 GB at this default batch and length. small prefers 24 GB.\n"
+      "mid is 9 layers at width 640, between small and base. It prefers 24 GB.\n"
       "base is a 24 GB model; prefer --seq-len 512 or less on a smaller card.\n"
       "base-medium is 18 layers at the base width. base-large is 20 layers\n"
       "at the base width. medium is 24 layers at width 1024. large is 36\n"
@@ -459,6 +460,7 @@ void report_pass(int64_t tokens, int batch, int seq) {
 nn::TransformerConfig preset_config(const std::string& name, int vocab) {
   if (name == "tiny") return llm::presets::tiny(vocab);
   if (name == "small") return llm::presets::small(vocab);
+  if (name == "mid") return llm::presets::mid(vocab);
   if (name == "base") return llm::presets::base(vocab);
   if (name == "base-medium") return llm::presets::base_medium(vocab);
   if (name == "base-large") return llm::presets::base_large(vocab);
@@ -466,6 +468,7 @@ nn::TransformerConfig preset_config(const std::string& name, int vocab) {
   if (name == "large") return llm::presets::large(vocab);
   if (name == "llama-tiny") return llm::presets::llama_tiny(vocab);
   if (name == "llama-small") return llm::presets::llama_small(vocab);
+  if (name == "llama-mid") return llm::presets::llama_mid(vocab);
   if (name == "llama-base") return llm::presets::llama_base(vocab);
   if (name == "llama-base-medium") return llm::presets::llama_base_medium(vocab);
   if (name == "llama-base-large") return llm::presets::llama_base_large(vocab);
@@ -473,6 +476,7 @@ nn::TransformerConfig preset_config(const std::string& name, int vocab) {
   if (name == "llama-large") return llm::presets::llama_large(vocab);
   if (name == "qwen-tiny") return llm::presets::qwen_tiny(vocab);
   if (name == "qwen-small") return llm::presets::qwen_small(vocab);
+  if (name == "qwen-mid") return llm::presets::qwen_mid(vocab);
   if (name == "qwen-base") return llm::presets::qwen_base(vocab);
   if (name == "qwen-base-medium") return llm::presets::qwen_base_medium(vocab);
   if (name == "qwen-base-large") return llm::presets::qwen_base_large(vocab);
@@ -480,6 +484,7 @@ nn::TransformerConfig preset_config(const std::string& name, int vocab) {
   if (name == "qwen-large") return llm::presets::qwen_large(vocab);
   if (name == "gpt2-tiny") return llm::presets::gpt2_tiny(vocab);
   if (name == "gpt2-small") return llm::presets::gpt2_small(vocab);
+  if (name == "gpt2-mid") return llm::presets::gpt2_mid(vocab);
   if (name == "gpt2-base") return llm::presets::gpt2_base(vocab);
   if (name == "gpt2-base-medium") return llm::presets::gpt2_base_medium(vocab);
   if (name == "gpt2-base-large") return llm::presets::gpt2_base_large(vocab);
@@ -487,6 +492,7 @@ nn::TransformerConfig preset_config(const std::string& name, int vocab) {
   if (name == "gpt2-large") return llm::presets::gpt2_large(vocab);
   if (name == "gpt3-tiny") return llm::presets::gpt3_tiny(vocab);
   if (name == "gpt3-small") return llm::presets::gpt3_small(vocab);
+  if (name == "gpt3-mid") return llm::presets::gpt3_mid(vocab);
   if (name == "gpt3-base") return llm::presets::gpt3_base(vocab);
   if (name == "gpt3-base-medium") return llm::presets::gpt3_base_medium(vocab);
   if (name == "gpt3-base-large") return llm::presets::gpt3_base_large(vocab);
@@ -494,6 +500,7 @@ nn::TransformerConfig preset_config(const std::string& name, int vocab) {
   if (name == "gpt3-large") return llm::presets::gpt3_large(vocab);
   if (name == "bert-tiny") return llm::presets::bert_tiny(vocab);
   if (name == "bert-small") return llm::presets::bert_small(vocab);
+  if (name == "bert-mid") return llm::presets::bert_mid(vocab);
   if (name == "bert-base") return llm::presets::bert_base(vocab);
   if (name == "bert-base-medium") return llm::presets::bert_base_medium(vocab);
   if (name == "bert-base-large") return llm::presets::bert_base_large(vocab);

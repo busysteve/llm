@@ -524,6 +524,16 @@ void check_presets() {
     nn::Transformer model(ctx, llm::presets::small(16000), 1);
     CHECK(param_numel(model) == 37368832);
   }
+  CHECK(llm::presets::mid(8).num_layers == 9);
+  CHECK(llm::presets::mid(8).d_model == 640);
+  CHECK(llm::presets::mid(8).num_heads == 10);
+  CHECK(llm::presets::mid(8).d_ff == 1792);
+  CHECK(llm::presets::mid(8).max_seq_len == 1024);
+  {
+    nn::Context ctx;
+    nn::Transformer model(ctx, llm::presets::mid(16000), 1);
+    CHECK(param_numel(model) == 66871040);
+  }
   {
     nn::Context ctx;
     nn::Transformer model(ctx, llm::presets::base(16000), 1);
@@ -576,6 +586,10 @@ void check_presets() {
   CHECK(llama.bias == false);
   CHECK(llm::presets::llama_small(8).positional == nn::PositionalEncoding::Rope);
   CHECK(llm::presets::llama_small(8).num_layers == 6);
+  CHECK(llm::presets::llama_mid(8).num_layers == 9);
+  CHECK(llm::presets::llama_mid(8).d_model == 640);
+  CHECK(llm::presets::llama_mid(8).d_ff == 1792);
+  CHECK(llm::presets::llama_mid(8).positional == nn::PositionalEncoding::Rope);
   CHECK(llm::presets::llama_base(8).d_model == 768);
   CHECK(llm::presets::llama_base(8).d_ff == 2048);
   CHECK(llm::presets::llama_base_medium(8).num_layers == 18);
@@ -601,6 +615,11 @@ void check_presets() {
       CHECK(param.name.find("pos_emb") == std::string::npos);
       CHECK(param.name.size() < 5 || param.name.compare(param.name.size() - 5, 5, ".bias") != 0);
     }
+  }
+  {
+    nn::Context ctx;
+    nn::Transformer model(ctx, llm::presets::llama_mid(16000), 1);
+    CHECK(param_numel(model) == 66203520);
   }
   {
     nn::Context ctx;
@@ -639,6 +658,12 @@ void check_presets() {
   CHECK(llm::presets::qwen_small(8).num_heads == 8);
   CHECK(llm::presets::qwen_small(8).num_kv_heads == 2);
   CHECK(llm::presets::qwen_small(8).head_dim == 128);
+  CHECK(llm::presets::qwen_mid(8).num_layers == 9);
+  CHECK(llm::presets::qwen_mid(8).d_model == 640);
+  CHECK(llm::presets::qwen_mid(8).num_heads == 10);
+  CHECK(llm::presets::qwen_mid(8).num_kv_heads == 2);
+  CHECK(llm::presets::qwen_mid(8).head_dim == 128);
+  CHECK(llm::presets::qwen_mid(8).d_ff == 1792);
   CHECK(llm::presets::qwen_base(8).d_model == 768);
   CHECK(llm::presets::qwen_base(8).num_heads == 12);
   CHECK(llm::presets::qwen_base(8).num_kv_heads == 4);
@@ -688,6 +713,11 @@ void check_presets() {
     nn::Context ctx;
     nn::Transformer model(ctx, llm::presets::qwen_small(16000), 1);
     CHECK(param_numel(model) == 38412288);
+  }
+  {
+    nn::Context ctx;
+    nn::Transformer model(ctx, llm::presets::qwen_mid(16000), 1);
+    CHECK(param_numel(model) == 69154944);
   }
   {
     nn::Context ctx;
@@ -763,6 +793,11 @@ void check_presets() {
   CHECK(llm::presets::gpt2_small(8).num_heads == 8);
   CHECK(llm::presets::gpt2_small(8).d_ff == 2048);
   CHECK(llm::presets::gpt2_small(8).max_seq_len == 1024);
+  CHECK(llm::presets::gpt2_mid(8).num_layers == 9);
+  CHECK(llm::presets::gpt2_mid(8).d_model == 640);
+  CHECK(llm::presets::gpt2_mid(8).num_heads == 10);
+  CHECK(llm::presets::gpt2_mid(8).d_ff == 2560);
+  CHECK(llm::presets::gpt2_mid(8).max_seq_len == 1024);
   CHECK(llm::presets::gpt2_base(8).num_layers == 12);
   CHECK(llm::presets::gpt2_base(8).d_model == 768);
   CHECK(llm::presets::gpt2_base(8).d_ff == 3072);
@@ -792,6 +827,10 @@ void check_presets() {
   CHECK(llm::presets::gpt3_small(8).max_seq_len == 2048);
   CHECK(llm::presets::gpt3_small(8).d_model == 512);
   CHECK(llm::presets::gpt3_small(8).d_ff == 2048);
+  CHECK(llm::presets::gpt3_mid(8).num_layers == 9);
+  CHECK(llm::presets::gpt3_mid(8).d_model == 640);
+  CHECK(llm::presets::gpt3_mid(8).d_ff == 2560);
+  CHECK(llm::presets::gpt3_mid(8).max_seq_len == 2048);
   CHECK(llm::presets::gpt3_base(8).num_layers == 12);
   CHECK(llm::presets::gpt3_base(8).d_model == 768);
   CHECK(llm::presets::gpt3_base(8).d_ff == 3072);
@@ -839,6 +878,11 @@ void check_presets() {
   }
   {
     nn::Context ctx;
+    nn::Transformer model(ctx, llm::presets::gpt2_mid(16000), 1);
+    CHECK(param_numel(model) == 65464320);
+  }
+  {
+    nn::Context ctx;
     nn::Transformer model(ctx, llm::presets::gpt2_base(16000), 1);
     CHECK(param_numel(model) == 110434432);
   }
@@ -882,6 +926,11 @@ void check_presets() {
   }
   {
     nn::Context ctx;
+    nn::Transformer model(ctx, llm::presets::gpt3_mid(16000), 1);
+    CHECK(param_numel(model) == 66119680);
+  }
+  {
+    nn::Context ctx;
     nn::Transformer model(ctx, llm::presets::gpt3_base(16000), 1);
     CHECK(param_numel(model) == 111220864);
   }
@@ -920,6 +969,11 @@ void check_presets() {
   CHECK(llm::presets::bert_small(8).d_model == 512);
   CHECK(llm::presets::bert_small(8).d_ff == 2048);
   CHECK(llm::presets::bert_small(8).max_seq_len == 512);
+  CHECK(llm::presets::bert_mid(8).num_layers == 9);
+  CHECK(llm::presets::bert_mid(8).d_model == 640);
+  CHECK(llm::presets::bert_mid(8).d_ff == 2560);
+  CHECK(llm::presets::bert_mid(8).max_seq_len == 512);
+  CHECK(llm::presets::bert_mid(8).causal == false);
   CHECK(llm::presets::bert_base(8).num_layers == 12);
   CHECK(llm::presets::bert_base(8).d_model == 768);
   CHECK(llm::presets::bert_base(8).d_ff == 3072);
@@ -961,6 +1015,11 @@ void check_presets() {
     nn::Context ctx;
     nn::Transformer model(ctx, llm::presets::bert_small(16000), 1);
     CHECK(param_numel(model) == 35578496);
+  }
+  {
+    nn::Context ctx;
+    nn::Transformer model(ctx, llm::presets::bert_mid(16000), 1);
+    CHECK(param_numel(model) == 65137920);
   }
   {
     nn::Context ctx;
