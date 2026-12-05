@@ -1,6 +1,7 @@
 #!/bin/sh
 # Configure and build llm against one backend:
-#   ./build.sh cuda     sibling ../nnCUDA  (CUDA nn, architecture 86 unless CMAKE_CUDA_ARCHITECTURES is set)
+#   ./build.sh cuda [N] sibling ../nnCUDA  (CUDA nn. N is the architecture, such as 75 or 86.
+#                        The default is 86. CMAKE_CUDA_ARCHITECTURES is used when N is omitted.)
 #   ./build.sh opencl   sibling ../nnCL    (OpenCL)
 #   ./build.sh amd      sibling ../nnROCm  (ROCm, architecture gfx1152 unless CMAKE_HIP_ARCHITECTURES is set)
 #   ./build.sh arc      sibling ../nnArc   (Intel Arc, SYCL via icpx, JIT SPIR-V)
@@ -11,13 +12,18 @@ set -eu
 
 cd "$(dirname "$0")"
 
-backend="${1:-}"
-nn_source="${NN_SOURCE:-}"
-
 usage() {
-  echo "usage: ./build.sh [cuda|opencl|amd|arc|agx]" >&2
+  echo "usage: ./build.sh [cuda|opencl|amd|arc|agx] [arch]" >&2
   exit 1
 }
+
+if [ "$#" -gt 2 ]; then
+  usage
+fi
+
+backend="${1:-}"
+cuda_arch="${2:-}"
+nn_source="${NN_SOURCE:-}"
 
 case "$backend" in
   cuda|nn|nncuda|nnCUDA)
@@ -48,6 +54,20 @@ case "$backend" in
     usage
     ;;
 esac
+
+if [ -n "$cuda_arch" ]; then
+  case "$cuda_arch" in
+    *[!0-9]*|0*)
+      echo "llm: CUDA architecture must be a number such as 75 or 86" >&2
+      exit 1
+      ;;
+  esac
+  if [ -f "$nn_source/src/kernels.cl" ] || [ -f "$nn_source/src/elementwise.hip" ] ||
+     [ -f "$nn_source/src/elementwise.cpp" ] || [ -f "$nn_source/src/kernels.metal" ]; then
+    echo "llm: the architecture number is only for the CUDA backend" >&2
+    exit 1
+  fi
+fi
 
 # Resolve icpx before touching build/. A missing compiler must not clear a cache
 # that was configured for another backend.
@@ -135,9 +155,10 @@ else
       rm -rf build
     fi
   fi
-  echo "llm backend: CUDA ($nn_source)"
+  arch="${cuda_arch:-${CMAKE_CUDA_ARCHITECTURES:-86}}"
+  echo "llm backend: CUDA ($nn_source) arch $arch"
   cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DNN_SOURCE="$nn_source" \
-    -DCMAKE_CUDA_ARCHITECTURES="${CMAKE_CUDA_ARCHITECTURES:-86}" \
+    -DCMAKE_CUDA_ARCHITECTURES="$arch" \
     -DCMAKE_CXX_COMPILER="$host_cxx" -DCMAKE_CUDA_HOST_COMPILER="$host_cxx"
 fi
 

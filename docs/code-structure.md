@@ -6,7 +6,7 @@
 
 | Command | Sibling | Marker |
 |---|---|---|
-| `./build.sh cuda` | `../nnCUDA` | none of the files below |
+| `./build.sh cuda [N]` | `../nnCUDA` | none of the files below. `N` is the CUDA architecture, default `86` |
 | `./build.sh opencl` | `../nnCL` | `src/kernels.cl` |
 | `./build.sh amd` | `../nnROCm` | `src/elementwise.hip` |
 | `./build.sh arc` | `../nnArc` | `src/elementwise.cpp` |

@@ -102,7 +102,7 @@ The tokens a policy samples after a [prompt](#prompt). In `RlTrainer`, an eos id
 
 ### Compute capability
 
-The CUDA architecture number. `CMAKE_CUDA_ARCHITECTURES` defaults to `86`, which is compute capability 8.6. The ROCm target is a separate name: `CMAKE_HIP_ARCHITECTURES` defaults to `gfx1152`.
+The CUDA architecture number. `./build.sh cuda` takes it as the second argument, as in `./build.sh cuda 75`. The default is `86`, which is compute capability 8.6. `CMAKE_CUDA_ARCHITECTURES` is used when that argument is omitted. The ROCm target is a separate name: `CMAKE_HIP_ARCHITECTURES` defaults to `gfx1152`.
 
 ### Context (device)
 
@@ -126,7 +126,7 @@ The supervised loss. At each trained position it is the negative [log-softmax](#
 
 ### CUDA
 
-The NVIDIA GPU platform. `./build.sh cuda` builds against the sibling tree `nnCUDA`, which uses the CUDA Toolkit, [cuBLAS](#cublas), and [cuDNN](#cudnn). Public `llm` headers do not include CUDA headers.
+The NVIDIA GPU platform. `./build.sh cuda` builds against the sibling tree `nnCUDA`, which uses the CUDA Toolkit, [cuBLAS](#cublas), and [cuDNN](#cudnn). The optional second argument is the [compute capability](#compute-capability), as in `./build.sh cuda 75`. Public `llm` headers do not include CUDA headers.
 
 ### cuBLAS
 
