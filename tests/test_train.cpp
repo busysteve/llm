@@ -77,6 +77,53 @@ int64_t param_numel(const nn::Transformer& model) {
   return n;
 }
 
+int64_t linear_numel(int in_features, int out_features, bool bias) {
+  int64_t n = static_cast<int64_t>(out_features) * in_features;
+  if (bias) n += out_features;
+  return n;
+}
+
+// Same shapes Transformer builds. A wide preset stores each weight and its
+// gradient on the device, so the count is checked without that allocation.
+int64_t parameter_count(const nn::TransformerConfig& config) {
+  const nn::TransformerConfig built = nn::apply_bias_flags(config);
+  const int d_model = built.d_model;
+  const int head_dim = built.head_dim == 0 ? d_model / built.num_heads : built.head_dim;
+  const int kv_heads = built.num_kv_heads == 0 ? built.num_heads : built.num_kv_heads;
+  const int q_dim = built.num_heads * head_dim;
+  const int kv_dim = kv_heads * head_dim;
+  const bool rope = built.positional == nn::PositionalEncoding::Rope;
+  const bool swiglu = built.activation == nn::TransformerActivation::SwiGLU;
+  const int64_t norm = rope ? d_model : static_cast<int64_t>(d_model) * 2;
+
+  int64_t attention = linear_numel(d_model, q_dim, built.qkv_bias) +
+                      linear_numel(d_model, kv_dim, built.qkv_bias) +
+                      linear_numel(d_model, kv_dim, built.qkv_bias) +
+                      linear_numel(q_dim, d_model, built.attn_out_bias);
+  if (built.qk_norm) attention += static_cast<int64_t>(head_dim) * 2;
+
+  const int fc1_out = swiglu ? built.d_ff * 2 : built.d_ff;
+  const int64_t block = norm + attention + norm + linear_numel(d_model, fc1_out, built.mlp_bias) +
+                        linear_numel(built.d_ff, d_model, built.mlp_bias);
+
+  int64_t n = static_cast<int64_t>(built.vocab_size) * d_model;
+  if (!rope) n += static_cast<int64_t>(built.max_seq_len) * d_model;
+  if (built.type_vocab_size > 0) n += static_cast<int64_t>(built.type_vocab_size) * d_model;
+  n += static_cast<int64_t>(built.num_layers) * block;
+  n += norm;
+  n += linear_numel(d_model, built.vocab_size, built.lm_head_bias);
+  return n;
+}
+
+void check_count(const nn::TransformerConfig& config, int64_t want) {
+  CHECK(parameter_count(config) == want);
+}
+
+void check_built_count(const nn::Transformer& model, const nn::TransformerConfig& config, int64_t want) {
+  check_count(config, want);
+  CHECK(param_numel(model) == want);
+}
+
 nn::TransformerConfig tiny_config(int vocab) {
   nn::TransformerConfig config;
   config.vocab_size = vocab;
@@ -526,29 +573,18 @@ void check_presets() {
   check_invalid([] { llm::presets::base(-3); }, "vocab_size");
   {
     nn::Context ctx;
-    nn::Transformer model(ctx, llm::presets::tiny(16000), 1);
-    CHECK(param_numel(model) == 11866624);
+    const nn::TransformerConfig config = llm::presets::tiny(16000);
+    nn::Transformer model(ctx, config, 1);
+    check_built_count(model, config, 11866624);
   }
-  {
-    nn::Context ctx;
-    nn::Transformer model(ctx, llm::presets::small(16000), 1);
-    CHECK(param_numel(model) == 37368832);
-  }
+  check_count(llm::presets::small(16000), 37368832);
   CHECK(llm::presets::mid(8).num_layers == 9);
   CHECK(llm::presets::mid(8).d_model == 640);
   CHECK(llm::presets::mid(8).num_heads == 10);
   CHECK(llm::presets::mid(8).d_ff == 1792);
   CHECK(llm::presets::mid(8).max_seq_len == 1024);
-  {
-    nn::Context ctx;
-    nn::Transformer model(ctx, llm::presets::mid(16000), 1);
-    CHECK(param_numel(model) == 66871040);
-  }
-  {
-    nn::Context ctx;
-    nn::Transformer model(ctx, llm::presets::base(16000), 1);
-    CHECK(param_numel(model) == 110335488);
-  }
+  check_count(llm::presets::mid(16000), 66871040);
+  check_count(llm::presets::base(16000), 110335488);
   CHECK(llm::presets::base_medium(8).num_layers == 18);
   CHECK(llm::presets::base_medium(8).d_model == 768);
   CHECK(llm::presets::base_medium(8).num_heads == 12);
@@ -558,16 +594,8 @@ void check_presets() {
   CHECK(llm::presets::base_large(8).d_model == 768);
   CHECK(llm::presets::base_large(8).num_heads == 12);
   CHECK(llm::presets::base_large(8).d_ff == 2048);
-  {
-    nn::Context ctx;
-    nn::Transformer model(ctx, llm::presets::base_medium(16000), 1);
-    CHECK(param_numel(model) == 152821248);
-  }
-  {
-    nn::Context ctx;
-    nn::Transformer model(ctx, llm::presets::base_large(16000), 1);
-    CHECK(param_numel(model) == 166983168);
-  }
+  check_count(llm::presets::base_medium(16000), 152821248);
+  check_count(llm::presets::base_large(16000), 166983168);
   CHECK(llm::presets::medium(8).num_layers == 24);
   CHECK(llm::presets::medium(8).d_model == 1024);
   CHECK(llm::presets::medium(8).num_heads == 16);
@@ -576,16 +604,8 @@ void check_presets() {
   CHECK(llm::presets::large(8).d_model == 1280);
   CHECK(llm::presets::large(8).num_heads == 20);
   CHECK(llm::presets::large(8).d_ff == 3584);
-  {
-    nn::Context ctx;
-    nn::Transformer model(ctx, llm::presets::medium(16000), 1);
-    CHECK(param_numel(model) == 342198272);
-  }
-  {
-    nn::Context ctx;
-    nn::Transformer model(ctx, llm::presets::large(16000), 1);
-    CHECK(param_numel(model) == 773839360);
-  }
+  check_count(llm::presets::medium(16000), 342198272);
+  check_count(llm::presets::large(16000), 773839360);
   check_invalid([] { llm::presets::llama_tiny(0); }, "vocab_size");
   const nn::TransformerConfig llama = llm::presets::llama_tiny(16000);
   CHECK(llama.positional == nn::PositionalEncoding::Rope);
@@ -620,37 +640,17 @@ void check_presets() {
   {
     nn::Context ctx;
     nn::Transformer model(ctx, llama, 1);
-    CHECK(param_numel(model) == 11602176);
+    check_built_count(model, llama, 11602176);
     for (const nn::NamedParam& param : model.parameters()) {
       CHECK(param.name.find("pos_emb") == std::string::npos);
       CHECK(param.name.size() < 5 || param.name.compare(param.name.size() - 5, 5, ".bias") != 0);
     }
   }
-  {
-    nn::Context ctx;
-    nn::Transformer model(ctx, llm::presets::llama_mid(16000), 1);
-    CHECK(param_numel(model) == 66203520);
-  }
-  {
-    nn::Context ctx;
-    nn::Transformer model(ctx, llm::presets::llama_base_medium(16000), 1);
-    CHECK(param_numel(model) == 152006400);
-  }
-  {
-    nn::Context ctx;
-    nn::Transformer model(ctx, llm::presets::llama_base_large(16000), 1);
-    CHECK(param_numel(model) == 166165248);
-  }
-  {
-    nn::Context ctx;
-    nn::Transformer model(ctx, llm::presets::llama_medium(16000), 1);
-    CHECK(param_numel(model) == 341099520);
-  }
-  {
-    nn::Context ctx;
-    nn::Transformer model(ctx, llm::presets::llama_large(16000), 1);
-    CHECK(param_numel(model) == 772435200);
-  }
+  check_count(llm::presets::llama_mid(16000), 66203520);
+  check_count(llm::presets::llama_base_medium(16000), 152006400);
+  check_count(llm::presets::llama_base_large(16000), 166165248);
+  check_count(llm::presets::llama_medium(16000), 341099520);
+  check_count(llm::presets::llama_large(16000), 772435200);
   check_invalid([] { llm::presets::qwen_tiny(0); }, "vocab_size");
   const nn::TransformerConfig qwen = llm::presets::qwen_tiny(16000);
   CHECK(qwen.positional == nn::PositionalEncoding::Rope);
@@ -700,7 +700,7 @@ void check_presets() {
   {
     nn::Context ctx;
     nn::Transformer model(ctx, qwen, 1);
-    CHECK(param_numel(model) == 12127488);
+    check_built_count(model, qwen, 12127488);
     bool saw_q = false;
     bool saw_k = false;
     for (const nn::NamedParam& param : model.parameters()) {
@@ -719,41 +719,13 @@ void check_presets() {
     CHECK(saw_q);
     CHECK(saw_k);
   }
-  {
-    nn::Context ctx;
-    nn::Transformer model(ctx, llm::presets::qwen_small(16000), 1);
-    CHECK(param_numel(model) == 38412288);
-  }
-  {
-    nn::Context ctx;
-    nn::Transformer model(ctx, llm::presets::qwen_mid(16000), 1);
-    CHECK(param_numel(model) == 69154944);
-  }
-  {
-    nn::Context ctx;
-    nn::Transformer model(ctx, llm::presets::qwen_base(16000), 1);
-    CHECK(param_numel(model) == 118970112);
-  }
-  {
-    nn::Context ctx;
-    nn::Transformer model(ctx, llm::presets::qwen_base_medium(16000), 1);
-    CHECK(param_numel(model) == 166166784);
-  }
-  {
-    nn::Context ctx;
-    nn::Transformer model(ctx, llm::presets::qwen_base_large(16000), 1);
-    CHECK(param_numel(model) == 181899008);
-  }
-  {
-    nn::Context ctx;
-    nn::Transformer model(ctx, llm::presets::qwen_medium(16000), 1);
-    CHECK(param_numel(model) == 366271488);
-  }
-  {
-    nn::Context ctx;
-    nn::Transformer model(ctx, llm::presets::qwen_large(16000), 1);
-    CHECK(param_numel(model) == 831426816);
-  }
+  check_count(llm::presets::qwen_small(16000), 38412288);
+  check_count(llm::presets::qwen_mid(16000), 69154944);
+  check_count(llm::presets::qwen_base(16000), 118970112);
+  check_count(llm::presets::qwen_base_medium(16000), 166166784);
+  check_count(llm::presets::qwen_base_large(16000), 181899008);
+  check_count(llm::presets::qwen_medium(16000), 366271488);
+  check_count(llm::presets::qwen_large(16000), 831426816);
   {
     const auto tok = llm::BpeTokenizer::train({"ab"}, 259);
     nn::TransformerConfig config = llm::presets::qwen_tiny(tok->vocab_size());
@@ -862,7 +834,7 @@ void check_presets() {
   {
     nn::Context ctx;
     nn::Transformer model(ctx, gpt2, 1);
-    CHECK(param_numel(model) == 11629696);
+    check_built_count(model, gpt2, 11629696);
     bool saw_pos = false;
     bool saw_fc1_bias = false;
     for (const nn::NamedParam& param : model.parameters()) {
@@ -881,45 +853,17 @@ void check_presets() {
     CHECK(saw_pos);
     CHECK(saw_fc1_bias);
   }
-  {
-    nn::Context ctx;
-    nn::Transformer model(ctx, llm::presets::gpt2_small(16000), 1);
-    CHECK(param_numel(model) == 35839616);
-  }
-  {
-    nn::Context ctx;
-    nn::Transformer model(ctx, llm::presets::gpt2_mid(16000), 1);
-    CHECK(param_numel(model) == 65464320);
-  }
-  {
-    nn::Context ctx;
-    nn::Transformer model(ctx, llm::presets::gpt2_base(16000), 1);
-    CHECK(param_numel(model) == 110434432);
-  }
-  {
-    nn::Context ctx;
-    nn::Transformer model(ctx, llm::presets::gpt2_base_medium(16000), 1);
-    CHECK(param_numel(model) == 152961664);
-  }
-  {
-    nn::Context ctx;
-    nn::Transformer model(ctx, llm::presets::gpt2_base_large(16000), 1);
-    CHECK(param_numel(model) == 167137408);
-  }
-  {
-    nn::Context ctx;
-    nn::Transformer model(ctx, llm::presets::gpt2_medium(16000), 1);
-    CHECK(param_numel(model) == 336144000);
-  }
-  {
-    nn::Context ctx;
-    nn::Transformer model(ctx, llm::presets::gpt2_large(16000), 1);
-    CHECK(param_numel(model) == 750677120);
-  }
+  check_count(llm::presets::gpt2_small(16000), 35839616);
+  check_count(llm::presets::gpt2_mid(16000), 65464320);
+  check_count(llm::presets::gpt2_base(16000), 110434432);
+  check_count(llm::presets::gpt2_base_medium(16000), 152961664);
+  check_count(llm::presets::gpt2_base_large(16000), 167137408);
+  check_count(llm::presets::gpt2_medium(16000), 336144000);
+  check_count(llm::presets::gpt2_large(16000), 750677120);
   {
     nn::Context ctx;
     nn::Transformer model(ctx, gpt3, 1);
-    CHECK(param_numel(model) == 11891840);
+    check_built_count(model, gpt3, 11891840);
     bool saw_pos = false;
     for (const nn::NamedParam& param : model.parameters()) {
       if (param.name == "pos_emb.weight") {
@@ -929,41 +873,13 @@ void check_presets() {
     }
     CHECK(saw_pos);
   }
-  {
-    nn::Context ctx;
-    nn::Transformer model(ctx, llm::presets::gpt3_small(16000), 1);
-    CHECK(param_numel(model) == 36363904);
-  }
-  {
-    nn::Context ctx;
-    nn::Transformer model(ctx, llm::presets::gpt3_mid(16000), 1);
-    CHECK(param_numel(model) == 66119680);
-  }
-  {
-    nn::Context ctx;
-    nn::Transformer model(ctx, llm::presets::gpt3_base(16000), 1);
-    CHECK(param_numel(model) == 111220864);
-  }
-  {
-    nn::Context ctx;
-    nn::Transformer model(ctx, llm::presets::gpt3_base_medium(16000), 1);
-    CHECK(param_numel(model) == 153748096);
-  }
-  {
-    nn::Context ctx;
-    nn::Transformer model(ctx, llm::presets::gpt3_base_large(16000), 1);
-    CHECK(param_numel(model) == 167923840);
-  }
-  {
-    nn::Context ctx;
-    nn::Transformer model(ctx, llm::presets::gpt3_medium(16000), 1);
-    CHECK(param_numel(model) == 337192576);
-  }
-  {
-    nn::Context ctx;
-    nn::Transformer model(ctx, llm::presets::gpt3_large(16000), 1);
-    CHECK(param_numel(model) == 751987840);
-  }
+  check_count(llm::presets::gpt3_small(16000), 36363904);
+  check_count(llm::presets::gpt3_mid(16000), 66119680);
+  check_count(llm::presets::gpt3_base(16000), 111220864);
+  check_count(llm::presets::gpt3_base_medium(16000), 153748096);
+  check_count(llm::presets::gpt3_base_large(16000), 167923840);
+  check_count(llm::presets::gpt3_medium(16000), 337192576);
+  check_count(llm::presets::gpt3_large(16000), 751987840);
   check_invalid([] { llm::presets::bert_tiny(0); }, "vocab_size");
   const nn::TransformerConfig bert = llm::presets::bert_tiny(16000);
   CHECK(bert.causal == false);
@@ -1008,7 +924,7 @@ void check_presets() {
   {
     nn::Context ctx;
     nn::Transformer model(ctx, bert, 1);
-    CHECK(param_numel(model) == 11499136);
+    check_built_count(model, bert, 11499136);
     bool saw_type = false;
     for (const nn::NamedParam& param : model.parameters()) {
       if (param.name == "type_emb.weight") {
@@ -1021,41 +937,13 @@ void check_presets() {
     }
     CHECK(saw_type);
   }
-  {
-    nn::Context ctx;
-    nn::Transformer model(ctx, llm::presets::bert_small(16000), 1);
-    CHECK(param_numel(model) == 35578496);
-  }
-  {
-    nn::Context ctx;
-    nn::Transformer model(ctx, llm::presets::bert_mid(16000), 1);
-    CHECK(param_numel(model) == 65137920);
-  }
-  {
-    nn::Context ctx;
-    nn::Transformer model(ctx, llm::presets::bert_base(16000), 1);
-    CHECK(param_numel(model) == 110042752);
-  }
-  {
-    nn::Context ctx;
-    nn::Transformer model(ctx, llm::presets::bert_base_medium(16000), 1);
-    CHECK(param_numel(model) == 152569984);
-  }
-  {
-    nn::Context ctx;
-    nn::Transformer model(ctx, llm::presets::bert_base_large(16000), 1);
-    CHECK(param_numel(model) == 166745728);
-  }
-  {
-    nn::Context ctx;
-    nn::Transformer model(ctx, llm::presets::bert_medium(16000), 1);
-    CHECK(param_numel(model) == 335621760);
-  }
-  {
-    nn::Context ctx;
-    nn::Transformer model(ctx, llm::presets::bert_large(16000), 1);
-    CHECK(param_numel(model) == 750024320);
-  }
+  check_count(llm::presets::bert_small(16000), 35578496);
+  check_count(llm::presets::bert_mid(16000), 65137920);
+  check_count(llm::presets::bert_base(16000), 110042752);
+  check_count(llm::presets::bert_base_medium(16000), 152569984);
+  check_count(llm::presets::bert_base_large(16000), 166745728);
+  check_count(llm::presets::bert_medium(16000), 335621760);
+  check_count(llm::presets::bert_large(16000), 750024320);
 }
 
 void check_masked(nn::Context& ctx) {
