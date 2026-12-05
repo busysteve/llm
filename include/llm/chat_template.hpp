@@ -7,11 +7,13 @@
 namespace llm {
 
 // How chat wraps a typed line. Dialogue is User:/Assistant:. Plain is the line
-// alone. Qwen is ChatML, which a Qwen GGUF expects.
-enum class ChatWrap { Dialogue, Plain, Qwen, Qwen25, Qwen3 };
+// alone. ChatML is basic ChatML for models trained with --chatml. Qwen is
+// basic ChatML, which a Qwen GGUF expects.
+enum class ChatWrap { Dialogue, Plain, ChatML, Qwen, Qwen25, Qwen3 };
 
 inline bool chat_uses_chatml(ChatWrap wrap) {
-  return wrap == ChatWrap::Qwen || wrap == ChatWrap::Qwen25 || wrap == ChatWrap::Qwen3;
+  return wrap == ChatWrap::ChatML || wrap == ChatWrap::Qwen ||
+         wrap == ChatWrap::Qwen25 || wrap == ChatWrap::Qwen3;
 }
 
 inline std::string_view chat_prompt_prefix(ChatWrap wrap) {
@@ -90,10 +92,8 @@ inline std::string chat_cut_reply(std::string reply, ChatWrap wrap) {
     size_t cut = std::string::npos;
     if (end_tok != std::string::npos) cut = end_tok;
     if (next_turn != std::string::npos && (cut == std::string::npos || next_turn < cut)) cut = next_turn;
-    if (cut != std::string::npos) {
-      while (cut > 0 && (reply[cut - 1] == '\n' || reply[cut - 1] == '\r')) --cut;
-      reply.resize(cut);
-    }
+    if (cut != std::string::npos) reply.resize(cut);
+    while (!reply.empty() && (reply.back() == '\n' || reply.back() == '\r')) reply.pop_back();
     return reply;
   }
   if (wrap == ChatWrap::Dialogue) {

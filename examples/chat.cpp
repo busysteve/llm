@@ -48,8 +48,9 @@ void usage() {
       "\n"
       "chat reads a line after you>. /quit and end of input exit. /reset clears\n"
       "the transcript. --once TEXT prints one reply and exits. --plain continues\n"
-      "the line with no User or Assistant tags. --template qwen wraps each turn\n"
-      "as ChatML for a Qwen GGUF.\n"
+      "the line with no User or Assistant tags. --chatml wraps each turn as ChatML\n"
+      "for models trained with --chatml. --template qwen wraps each turn as ChatML\n"
+      "for a Qwen GGUF.\n"
       "\n"
       "  --model DIR                required\n"
       "  --max-new-tokens N         default 128\n"
@@ -60,6 +61,7 @@ void usage() {
       "  --seed N                   default 1\n"
       "  --once TEXT                one reply, then exit\n"
       "  --plain                    no User:/Assistant: tags\n"
+      "  --chatml                   ChatML turns (<|im_start|>user / assistant)\n"
       "  --template qwen|qwen2.5|qwen3  Basic ChatML or upstream Qwen text prompts\n"
       "  --thinking on|off              Qwen3 thinking mode (default on)\n"
       "\n"
@@ -72,11 +74,11 @@ void usage() {
       "The reply is printed as generated. A decoded newline and \"User:\" does not\n"
       "end it.\n"
       "\n"
-      "--template qwen writes <|im_start|>user, the line, <|im_end|>, and\n"
-      "<|im_start|>assistant. A completed turn closes the assistant text with\n"
-      "<|im_end|>. The reply is cut at <|im_end|> or a newline and <|im_start|>.\n"
-      "The leading space stays on screen. --plain and --template qwen together\n"
-      "are rejected.\n"
+      "--chatml and --template qwen write <|im_start|>user, the line, <|im_end|>,\n"
+      "and <|im_start|>assistant. A completed turn closes the assistant text with\n"
+      "<|im_end|>. The reply is cut at <|im_end|> or <|im_start|>, and trailing CR\n"
+      "and LF are removed. The leading space stays on screen. Combining --plain,\n"
+      "--chatml, or --template is rejected.\n"
       "\n"
       "A causal checkpoint prefills the prompt and samples with decode_step.\n"
       "A bidirectional checkpoint, including bert-*, appends the pad id and\n"
@@ -129,11 +131,20 @@ Options parse(int argc, char** argv) {
     else if (flag == "--seed") opt.seed = need_int(i, argc, argv);
     else if (flag == "--once") opt.once = need(i, argc, argv);
     else if (flag == "--plain") {
-      if (llm::chat_uses_chatml(opt.wrap)) throw std::runtime_error("template");
+      if (opt.wrap != llm::ChatWrap::Dialogue && opt.wrap != llm::ChatWrap::Plain) {
+        throw std::runtime_error("template");
+      }
       opt.wrap = llm::ChatWrap::Plain;
+    } else if (flag == "--chatml") {
+      if (opt.wrap != llm::ChatWrap::Dialogue && opt.wrap != llm::ChatWrap::ChatML) {
+        throw std::runtime_error("template");
+      }
+      opt.wrap = llm::ChatWrap::ChatML;
     } else if (flag == "--template") {
       const std::string name = need(i, argc, argv);
-      if (opt.wrap == llm::ChatWrap::Plain) throw std::runtime_error("template");
+      if (opt.wrap == llm::ChatWrap::Plain || opt.wrap == llm::ChatWrap::ChatML) {
+        throw std::runtime_error("template");
+      }
       if (name == "qwen") opt.wrap = llm::ChatWrap::Qwen;
       else if (name == "qwen2.5") opt.wrap = llm::ChatWrap::Qwen25;
       else if (name == "qwen3") opt.wrap = llm::ChatWrap::Qwen3;

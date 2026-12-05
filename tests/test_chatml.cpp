@@ -86,7 +86,22 @@ void run_chatml_tests() {
   CHECK(mp.documents[0].turns[1].content == "Reply 1.\n\nReply 2.");
   CHECK(mp.documents[1].turns[0].content == "Second?");
 
-  // Chat template helpers: cut at offset 0 and insert missing Dialogue space.
+  // Chat template helpers: ChatML wrap, cut at offset 0, and insert missing Dialogue space.
+  CHECK(llm::chat_uses_chatml(llm::ChatWrap::ChatML));
+  CHECK(llm::chat_prompt_prefix(llm::ChatWrap::ChatML).empty());
+  CHECK(llm::chat_prompt({}, "Who?", llm::ChatWrap::ChatML) == llm::chatml_prompt("Who?"));
+  CHECK(llm::chat_completed_turn("Who?", "The keeper.", llm::ChatWrap::ChatML) ==
+        "<|im_start|>user\nWho?<|im_end|>\n<|im_start|>assistant\nThe keeper.<|im_end|>\n");
+  CHECK(llm::chat_prompt({{"Who?", "The keeper."}}, "When?", llm::ChatWrap::ChatML) ==
+        "<|im_start|>user\nWho?<|im_end|>\n<|im_start|>assistant\nThe keeper.<|im_end|>\n"
+        "<|im_start|>user\nWhen?<|im_end|>\n<|im_start|>assistant\n");
+  CHECK(llm::chat_cut_reply("The keeper.<|im_end|>\n<|im_start|>user", llm::ChatWrap::ChatML) ==
+        "The keeper.");
+  CHECK(llm::chat_cut_reply("The keeper.\n<|im_start|>user\nnext", llm::ChatWrap::ChatML) ==
+        "The keeper.");
+  CHECK(llm::chat_cut_reply("The keeper.\r\n", llm::ChatWrap::ChatML) == "The keeper.");
+  CHECK(llm::chat_cut_reply("<|im_start|>user\nhi", llm::ChatWrap::ChatML).empty());
+  CHECK(llm::chat_shown_reply(" hi", llm::ChatWrap::ChatML) == " hi");
   CHECK(llm::chat_cut_reply("<|im_start|>user\nhi", llm::ChatWrap::Qwen).empty());
   CHECK(llm::chat_cut_reply("hi\n<|im_start|>user", llm::ChatWrap::Qwen) == "hi");
   CHECK(llm::chat_completed_turn("Hi?", "Hello.", llm::ChatWrap::Dialogue) ==

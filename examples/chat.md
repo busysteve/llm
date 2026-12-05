@@ -1,6 +1,6 @@
 # How to converse with a trained model
 
-`chat` is the dialogue example in [`chat.cpp`](chat.cpp). It loads `model.bin` and a tokenizer from a directory written by [`train_data`](train_data.md), [`gguf from`](gguf.md), or [`hf import`](hf.md), and continues a `User:` / `Assistant:` transcript. `--plain` continues the line as a prompt with those tags left off, which matches a book checkpoint. `--template qwen` wraps each turn as ChatML for a Qwen directory from `gguf from`. It does not train. It is a separate program from `llm_tests`.
+`chat` is the dialogue example in [`chat.cpp`](chat.cpp). It loads `model.bin` and a tokenizer from a directory written by [`train_data`](train_data.md), [`gguf from`](gguf.md), or [`hf import`](hf.md), and continues a `User:` / `Assistant:` transcript. `--plain` continues the line as a prompt with those tags left off, which matches a book checkpoint. `--chatml` wraps each turn as ChatML for models trained with `train_data --chatml` or `finetune --chatml`. `--template qwen` wraps each turn as ChatML for a Qwen directory from `gguf from`. It does not train. It is a separate program from `llm_tests`.
 
 Build from the repository root. Requirements are in the [README](../README.md).
 
@@ -115,6 +115,20 @@ you> /quit
 model> <continuation>
 ```
 
+## A ChatML checkpoint
+
+A model trained with `train_data --chatml` or `finetune --chatml` expects `<|im_start|>` / `<|im_end|>` turns instead of `User:` / `Assistant:`. Pass `--chatml` to wrap each exchange the same way.
+
+```bash
+./build/chat --model chat-run --chatml
+```
+
+`--once` works with `--chatml`.
+
+```bash
+./build/chat --model chat-run --chatml --once "Who rings the bell at dawn?" --temperature 0 --top-k 1
+```
+
 ## How a turn is built
 
 Completed turns are stored as `User: ...\nAssistant:...\n`. The next prompt is that transcript, then `User: `, the line you typed, a newline, and `Assistant:`. The model generates the reply, including the space after the colon.
@@ -125,7 +139,7 @@ Sampling stops on the tokenizer eos id. A Hugging Face directory with `eos_token
 
 With `--plain`, a completed turn is the line, the reply, and a newline. The next prompt is that transcript then the line. A decoded newline and `User:` does not end the reply. One leading space stays on screen.
 
-`--template qwen` writes a completed turn as `<|im_start|>user`, a newline, the line, `<|im_end|>`, a newline, `<|im_start|>assistant`, a newline, the reply, and `<|im_end|>`. The next prompt ends at `<|im_start|>assistant` and a newline, with no reply yet. The reply is cut at `<|im_end|>` or at a newline followed by `<|im_start|>`. One leading space stays on screen. `--plain` and `--template qwen` together fail with `template`. `--template qwen2.5` adds the default system message for the Qwen2.5 Instruct snapshot. `--template qwen3` applies Qwen3's text-only user and assistant template and removes completed reasoning spans from conversation history. Use `--thinking off` with that template to start the answer with the upstream empty thinking block. These two templates tokenize the rendered prompt without additional BOS or EOS tokens.
+`--chatml` and `--template qwen` write a completed turn as `<|im_start|>user`, a newline, the line, `<|im_end|>`, a newline, `<|im_start|>assistant`, a newline, the reply, and `<|im_end|>`. The next prompt ends at `<|im_start|>assistant` and a newline, with no reply yet. The reply is cut at `<|im_end|>` or `<|im_start|>`, and trailing CR and LF are removed. One leading space stays on screen. Combining `--plain`, `--chatml`, or `--template` fails with `template`. `--template qwen2.5` adds the default system message for the Qwen2.5 Instruct snapshot. `--template qwen3` applies Qwen3's text-only user and assistant template and removes completed reasoning spans from conversation history. Use `--thinking off` with that template to start the answer with the upstream empty thinking block. These ChatML wraps tokenize the rendered prompt without additional BOS or EOS tokens.
 
 Each call encodes the whole prompt. A causal model prefills it. A bidirectional model runs `forward` once per new token. Nothing is kept in the KV cache between turns.
 
@@ -146,6 +160,7 @@ Most presets use `max_seq_len` 1024. Every `gpt3-*` preset uses 2048. Every `ber
 | `--seed N` | 1 | sampling rng |
 | `--once TEXT` | | one reply, then exit |
 | `--plain` | | prompt is the line, with no `User:` / `Assistant:` tags |
+| `--chatml` | | wrap each turn as ChatML (`<|im_start|>user` / `assistant`) for models trained with `--chatml` |
 | `--template qwen\|qwen2.5\|qwen3` | | Use basic ChatML or the corresponding Qwen text template |
 | `--thinking on\|off` | on | Qwen3 thinking mode |
 
@@ -158,7 +173,7 @@ Errors print `chat: <reason>` on stderr. In an interactive session the process s
 | `model` | `--model` or `model.bin` is missing |
 | `tokenizer` | The directory has no readable tokenizer |
 | `tokenizer` | `tokenizer.json` is not a byte-level BPE this build accepts |
-| `template` | `--template` is not `qwen`, or it is combined with `--plain` |
+| `template` | `--template` is unknown, or `--plain`, `--chatml`, and `--template` are combined |
 | `prompt` | `--once` was given an empty string |
 | `max_seq_len` | the line plus `--max-new-tokens` is longer than the model allows |
 | `mask_token` | a bidirectional checkpoint has a pad id outside the model vocabulary |
