@@ -5,11 +5,17 @@
 #include "nn/transformer.hpp"
 
 #include <csignal>
+#include <cstdint>
 #include <filesystem>
 #include <limits>
 #include <random>
 
 namespace llm {
+
+enum class LrSchedule {
+  Cosine,
+  ConstantAnneal,
+};
 
 struct TrainConfig {
   float learning_rate = 3e-4f;
@@ -25,6 +31,11 @@ struct TrainConfig {
   int grad_accum_steps = 1;
   int warmup_steps = 100;
   float min_lr = 3e-5f;
+  LrSchedule lr_schedule = LrSchedule::Cosine;
+  // Steps in one pass over the training corpus. 0 computes it from the dataset
+  // passed to fit. Positive values are used for epoch display and
+  // ConstantAnneal's final-epoch decay window.
+  int steps_per_epoch = 0;
   int log_every = 50;
   int eval_every = 500;
   int eval_batches = 20;
@@ -49,6 +60,12 @@ struct TrainConfig {
   // and returns that step. A signal handler may set the flag.
   volatile std::sig_atomic_t* stop_flag = nullptr;
 };
+
+// Steps in one pass over usable_tokens at the given batch shape.
+int steps_per_epoch(int64_t usable_tokens, int batch_size, int grad_accum_steps, int seq_len);
+
+// 1-based epoch for a 1-based step.
+int epoch_at(int step, int steps_per_epoch);
 
 // step is 1-based. This is the schedule fit uses.
 float learning_rate_at(const TrainConfig& cfg, int step);

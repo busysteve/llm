@@ -74,25 +74,25 @@ A first run with a smaller vocab spends less time in the tokenizer. Tokenizer tr
   --prompt "The morning after"
 ```
 
-Progress is printed on stderr: each file and its size, or `read stdin (<bytes> bytes)`, then the vocab and byte count, `encoded <N> tokens`, and `one pass is <K> steps at batch <B> seq <S>`. `K` is the training token count divided by `batch * seq_len`, rounded up. With `--early-stop` that count is the train side of the file cut, and the line `holdout train=<n> valid=<n> files=<train>+<valid> early_stop=<n> eval_every=<n>` is printed between the token count and the one-pass line. The saved paths follow. `--tokenize-only`, `--resume`, and `--reuse-tokens` print the one-pass line too. `--resume` prints `loaded <N> tokens` and `--reuse-tokens` prints `reusing <N> tokens` in place of `encoded`. Training steps are printed on stdout. Each of those lines starts with the local time:
+Progress is printed on stderr: each file and its size, or `read stdin (<bytes> bytes)`, then the vocab and byte count, `encoded <N> tokens`, and `one pass is <K> steps at batch <B> seq <S>` (or `batch <B> accum <A> seq <S>` when `--accum` is above 1). `K` is the usable training token count divided by `batch * accum * seq_len`, rounded up, excluding documents shorter than `--seq-len + 1` tokens. With `--early-stop` that count is the train side of the file cut, and `holdout train=<n> valid=<n> files=<train>+<valid> early_stop=<n> eval_every=<n>` is printed before the one-pass line. With `--epochs`, `epochs <E> (<total> steps, <K> steps/epoch)` follows. `--tokenize-only`, `--resume`, and `--reuse-tokens` print the one-pass line too. `--resume` prints `loaded <N> tokens` and `--reuse-tokens` prints `reusing <N> tokens` in place of `encoded`. Training steps are printed on stdout. Each of those lines starts with the local time followed by the 1-based epoch:
 
 ```
-YYYY-MM-DD hh:mm:ss.sss step 10 loss <loss> lr <lr> grad_norm <norm>
+YYYY-MM-DD hh:mm:ss.sss epoch 1 step 10 loss <loss> lr <lr> grad_norm <norm>
 ```
 
-When a signal stops the run, stdout prints `YYYY-MM-DD hh:mm:ss.sss stop step <step>` and the process exits before the continuation. When `--resume` continues a checkpoint, stderr prints `resuming step <N>` and the next stdout step is `N + 1`. When that checkpoint has already reached `--steps`, stderr prints `resume step <N> reached steps <steps>` and no further update runs. When `--lr-new` restarts the schedule, stderr prints `lr-new step 1 (AdamW step <N>)` and the next stdout step is `1`. When `--reuse-tokens` restarts on the saved stream, stderr prints `reusing <N> tokens` and the next stdout step is `1`. When `--tokenize-only` finishes, stderr prints `tokenize only` and the process exits before the model.
+When a signal stops the run, stdout prints `YYYY-MM-DD hh:mm:ss.sss epoch <epoch> stop step <step>` and the process exits before the continuation. When `--resume` continues a checkpoint, stderr prints `resuming step <N>` and the next stdout step is `N + 1`. When that checkpoint has already reached the target step count, stderr prints `resume step <N> reached steps <steps>` and no further update runs. When `--lr-new` restarts the schedule, stderr prints `lr-new step 1 (AdamW step <N>)` and the next stdout step is `1`. When `--reuse-tokens` restarts on the saved stream, stderr prints `reusing <N> tokens` and the next stdout step is `1`. When `--tokenize-only` finishes, stderr prints `tokenize only` and the process exits before the model.
 
 When `--min-loss` trips, stdout also prints:
 
 ```
-YYYY-MM-DD hh:mm:ss.sss min_loss step <step> loss <loss>
+YYYY-MM-DD hh:mm:ss.sss epoch <epoch> min_loss step <step> loss <loss>
 ```
 
 `<step>` is the update that reached the threshold, and `<loss>` is that step's training loss. With `--early-stop`, validation lines are printed on the same stream:
 
 ```
-YYYY-MM-DD hh:mm:ss.sss step 50 eval_ce <loss> perplexity <exp(loss)>
-YYYY-MM-DD hh:mm:ss.sss early_stop step <last> best_step <best> best_eval_ce <loss>
+YYYY-MM-DD hh:mm:ss.sss epoch <epoch> step 50 eval_ce <loss> perplexity <exp(loss)>
+YYYY-MM-DD hh:mm:ss.sss epoch <epoch> early_stop step <last> best_step <best> best_eval_ce <loss>
 ```
 
 When a decoder finishes, stdout ends with:
@@ -160,15 +160,18 @@ Load the saved tokenizer and `model.bin` together. `chat` does that for a dialog
 | `--tokenizer-dir DIR` | `qwen25-hf` | directory with the Qwen2.5 tokenizer files for a new run |
 | `--seq-len N` | 256 | tokens per example, at most the context cap |
 | `--batch N` | 4 | examples per step |
-| `--steps N` | 1000 | AdamW updates |
+| `--steps N` | 1000 | AdamW updates (mutually exclusive with `--epochs`) |
+| `--epochs N` | off | train for `N` epochs (`N * steps_per_epoch` updates) instead of `--steps` |
 | `--accum N` | 1 | micro-batches per update |
 | `--warmup N` | 100 | linear warmup steps |
 | `--log-every N` | 10 | print every Nth step |
-| `--early-stop N` | 0 | stop after N validation evals with no loss drop. 0 keeps training for `--steps` |
+| `--early-stop N` | 0 | stop after N validation evals with no loss drop. 0 keeps training for the full run |
 | `--min-loss FLOAT` | off | stop when a step's training loss is at or below `FLOAT` and keep that step |
-| `--eval-every N` | 0, or `min(50, --steps)` when `--early-stop` is positive | steps between validation evals |
+| `--eval-every N` | 0, or `min(50, total steps)` when `--early-stop` is positive | steps between validation evals |
 | `--valid-fraction FLOAT` | 0.1 | fraction of tokens held out as whole files when `--early-stop` is positive |
 | `--lr FLOAT` | 3e-4 | peak learning rate |
+| `--min-lr FLOAT` | one tenth of `--lr` | minimum learning rate floor |
+| `--lr-anneal` | off | hold `--lr` constant after warmup through epochs `1..(N-1)`, then linearly anneal to `--min-lr` over the final epoch |
 | `--prompt TEXT` | opening of the first file, or of the stdin document. With `--chatml`, the first user turn and the assistant head | text to continue. With `--dir`, the first file is the first path in lexicographic order |
 | `--max-new-tokens N` | 80 | tokens to sample after training |
 | `--temperature FLOAT` | 0.8 | `0` is greedy |
@@ -320,6 +323,8 @@ Errors print `train_data: <reason>` on stderr and the process exits 1. Common re
 | `use_rope` | a RoPE preset (`llama-*` or `qwen-*`) has an odd head dim |
 | `d_ff` | the feed-forward width is illegal for this block |
 | `seq_len` | `--seq-len` is above the context cap (`--max-seq`, or the preset cap: 1024, 2048 for `gpt3-*`, or 512 for `bert-*`) |
+| `epochs` | `--epochs` is below 1, combined with `--steps`, or overflows `int` steps |
+| `min_lr` | `--min-lr` is negative, non-finite, or above `--lr` |
 | `early_stop` | `--early-stop` is negative |
 | `min_loss` | `--min-loss` is negative or infinite |
 | `eval_every` | `--early-stop` is positive and `--eval-every` is not in `1 .. --steps` |

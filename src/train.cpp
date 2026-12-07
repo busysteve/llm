@@ -2,9 +2,11 @@
 
 #include "nn/loss.hpp"
 
+#include <algorithm>
 #include <cstdarg>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <ctime>
 #include <limits>
@@ -62,6 +64,7 @@ void validate(const TrainConfig& cfg) {
   if (cfg.start_step > cfg.max_steps) throw std::invalid_argument("start_step");
   require_positive(cfg.grad_accum_steps, "grad_accum_steps");
   require_non_negative(cfg.warmup_steps, "warmup_steps");
+  require_non_negative(cfg.steps_per_epoch, "steps_per_epoch");
   require_non_negative(cfg.log_every, "log_every");
   require_non_negative(cfg.eval_every, "eval_every");
   require_non_negative(cfg.eval_batches, "eval_batches");
@@ -170,6 +173,30 @@ float mean_loss(TextDataset& data, nn::Context& ctx, nn::Transformer& model, con
 
 }  // namespace
 
+int steps_per_epoch(int64_t usable_tokens, int batch_size, int grad_accum_steps, int seq_len) {
+  if (usable_tokens < 1) throw std::invalid_argument("short corpus");
+  require_positive(batch_size, "batch_size");
+  require_positive(grad_accum_steps, "grad_accum_steps");
+  require_positive(seq_len, "seq_len");
+  const int64_t per_micro = static_cast<int64_t>(batch_size) * static_cast<int64_t>(seq_len);
+  const int64_t max_i64 = std::numeric_limits<int64_t>::max();
+  const int64_t per_step =
+      per_micro > max_i64 / static_cast<int64_t>(grad_accum_steps)
+          ? max_i64
+          : per_micro * static_cast<int64_t>(grad_accum_steps);
+  const int64_t steps = (usable_tokens - 1) / per_step + 1;
+  if (steps > static_cast<int64_t>(std::numeric_limits<int>::max())) {
+    throw std::invalid_argument("steps_per_epoch");
+  }
+  return static_cast<int>(steps);
+}
+
+int epoch_at(int step, int spe) {
+  require_positive(spe, "steps_per_epoch");
+  if (step < 1) return 1;
+  return (step - 1) / spe + 1;
+}
+
 float learning_rate_at(const TrainConfig& cfg, int step) {
   if (step < 1) return cfg.warmup_steps > 0 ? 0.f : cfg.learning_rate;
   if (cfg.warmup_steps > 0 && step <= cfg.warmup_steps) {
@@ -178,6 +205,20 @@ float learning_rate_at(const TrainConfig& cfg, int step) {
     return cfg.learning_rate * static_cast<float>(step) / static_cast<float>(cfg.warmup_steps);
   }
   if (cfg.max_steps > cfg.warmup_steps) {
+    if (cfg.lr_schedule == LrSchedule::ConstantAnneal) {
+      const int64_t anneal_len =
+          cfg.steps_per_epoch > 0 ? static_cast<int64_t>(cfg.steps_per_epoch)
+                                  : static_cast<int64_t>(cfg.max_steps - cfg.warmup_steps);
+      const int64_t decay_start = std::max(
+          static_cast<int64_t>(cfg.warmup_steps),
+          static_cast<int64_t>(cfg.max_steps) - anneal_len);
+      if (step <= decay_start) return cfg.learning_rate;
+      if (decay_start == 0 && cfg.max_steps == 1) return cfg.learning_rate;
+      if (step >= cfg.max_steps) return cfg.min_lr;
+      const float progress = static_cast<float>(static_cast<int64_t>(step) - decay_start) /
+                             static_cast<float>(static_cast<int64_t>(cfg.max_steps) - decay_start);
+      return cfg.learning_rate + (cfg.min_lr - cfg.learning_rate) * progress;
+    }
     if (cfg.warmup_steps == 0 && cfg.max_steps == 1) return cfg.learning_rate;
     if (step >= cfg.max_steps) return cfg.min_lr;
     const float progress = static_cast<float>(step - cfg.warmup_steps) /
@@ -200,65 +241,74 @@ int Trainer::fit(TextDataset& train, TextDataset* valid, std::mt19937& rng) {
     throw std::invalid_argument("early_stop_patience");
   }
 
+  TrainConfig run_cfg = cfg_;
+  if (run_cfg.steps_per_epoch == 0) {
+    const int64_t usable = train.usable_tokens(run_cfg.seq_len);
+    run_cfg.steps_per_epoch =
+        steps_per_epoch(usable, run_cfg.batch_size, run_cfg.grad_accum_steps, run_cfg.seq_len);
+  }
+
   BestStep best;
   bool have_best = false;
   int waited = 0;
-  int last_step = cfg_.max_steps;
+  int last_step = run_cfg.max_steps;
   bool hit_min_loss = false;
   float stop_loss = 0.f;
 
-  for (int step = cfg_.start_step; step <= cfg_.max_steps; ++step) {
-    const float lr = learning_rate_at(cfg_, step);
+  for (int step = run_cfg.start_step; step <= run_cfg.max_steps; ++step) {
+    const float lr = learning_rate_at(run_cfg, step);
+    const int epoch = epoch_at(step, run_cfg.steps_per_epoch);
     opt_->set_learning_rate(lr);
     model_->train();
     model_->zero_grad();
 
     float loss_sum = 0.f;
-    for (int micro = 0; micro < cfg_.grad_accum_steps; ++micro) {
-      Batch batch = train.next(*ctx_, cfg_.batch_size, cfg_.seq_len, rng);
-      if (cfg_.masked_lm) {
-        apply_mask(*ctx_, batch, model_vocab(*model_), cfg_.mask_token, cfg_.mask_prob, rng);
+    for (int micro = 0; micro < run_cfg.grad_accum_steps; ++micro) {
+      Batch batch = train.next(*ctx_, run_cfg.batch_size, run_cfg.seq_len, rng);
+      if (run_cfg.masked_lm) {
+        apply_mask(*ctx_, batch, model_vocab(*model_), run_cfg.mask_token, run_cfg.mask_prob, rng);
       }
       const nn::Tensor& logits = model_->forward(batch.input_ids);
       nn::LossResult loss = nn::sequence_cross_entropy(*ctx_, logits, batch.labels, -100);
-      if (cfg_.abort_on_non_finite && !std::isfinite(loss.loss)) {
+      if (run_cfg.abort_on_non_finite && !std::isfinite(loss.loss)) {
         throw std::runtime_error("non-finite loss");
       }
-      loss.grad_logits.scale(1.f / static_cast<float>(cfg_.grad_accum_steps));
+      loss.grad_logits.scale(1.f / static_cast<float>(run_cfg.grad_accum_steps));
       model_->backward(loss.grad_logits);
       loss_sum += loss.loss;
     }
-    const float loss_value = loss_sum / static_cast<float>(cfg_.grad_accum_steps);
+    const float loss_value = loss_sum / static_cast<float>(run_cfg.grad_accum_steps);
 
     float grad_norm = 0.f;
-    if (cfg_.grad_clip_norm > 0.f) {
-      grad_norm = nn::clip_grad_norm(model_->parameters(), cfg_.grad_clip_norm);
-    } else if (cfg_.abort_on_non_finite) {
+    if (run_cfg.grad_clip_norm > 0.f) {
+      grad_norm = nn::clip_grad_norm(model_->parameters(), run_cfg.grad_clip_norm);
+    } else if (run_cfg.abort_on_non_finite) {
       // clip_grad_norm is the only grad reduction. A huge limit leaves a finite norm unscaled.
       grad_norm = nn::clip_grad_norm(model_->parameters(), std::numeric_limits<float>::max());
     }
-    if (cfg_.abort_on_non_finite && !std::isfinite(grad_norm)) {
+    if (run_cfg.abort_on_non_finite && !std::isfinite(grad_norm)) {
       throw std::runtime_error("non-finite grad");
     }
 
     opt_->step();
 
-    if (cfg_.log_every > 0 && step % cfg_.log_every == 0) {
-      log_line("step %d loss %.6f lr %.8g grad_norm %.6f\n", step, loss_value, lr, grad_norm);
+    if (run_cfg.log_every > 0 && step % run_cfg.log_every == 0) {
+      log_line("epoch %d step %d loss %.6f lr %.8g grad_norm %.6f\n", epoch, step, loss_value, lr,
+               grad_norm);
     }
 
     // A signal handler only sets the flag. The save runs here, after the step.
-    if (cfg_.stop_flag != nullptr && *cfg_.stop_flag != 0) {
+    if (run_cfg.stop_flag != nullptr && *run_cfg.stop_flag != 0) {
       model_->zero_grad();
       model_->train();
-      if (!cfg_.checkpoint_path.empty()) model_->save(cfg_.checkpoint_path, opt_);
-      log_line("stop step %d\n", step);
+      if (!run_cfg.checkpoint_path.empty()) model_->save(run_cfg.checkpoint_path, opt_);
+      log_line("epoch %d stop step %d\n", epoch, step);
       return step;
     }
 
     // The logged loss is this step's mean, measured before the update.
     // Keep the weights from that update and skip an older validation restore.
-    if (std::isfinite(cfg_.min_loss) && std::isfinite(loss_value) && loss_value <= cfg_.min_loss) {
+    if (std::isfinite(run_cfg.min_loss) && std::isfinite(loss_value) && loss_value <= run_cfg.min_loss) {
       hit_min_loss = true;
       stop_loss = loss_value;
       last_step = step;
@@ -266,25 +316,26 @@ int Trainer::fit(TextDataset& train, TextDataset* valid, std::mt19937& rng) {
     }
 
     bool stop = false;
-    if (valid != nullptr && cfg_.eval_every > 0 && cfg_.eval_batches > 0 && step % cfg_.eval_every == 0) {
+    if (valid != nullptr && run_cfg.eval_every > 0 && run_cfg.eval_batches > 0 &&
+        step % run_cfg.eval_every == 0) {
       model_->eval();
-      const float mean_ce = mean_loss(*valid, *ctx_, *model_, cfg_, rng);
+      const float mean_ce = mean_loss(*valid, *ctx_, *model_, run_cfg, rng);
       const float perplexity = std::exp(mean_ce);
-      log_line("step %d eval_ce %.6f perplexity %.6f\n", step, mean_ce, perplexity);
+      log_line("epoch %d step %d eval_ce %.6f perplexity %.6f\n", epoch, step, mean_ce, perplexity);
       model_->train();
 
-      if (cfg_.early_stop_patience > 0) {
+      if (run_cfg.early_stop_patience > 0) {
         // The first finite eval is the baseline. A later drop has to beat min_delta.
         const bool improved = std::isfinite(mean_ce) &&
-                              (!have_best || (best.eval_ce - mean_ce) > cfg_.early_stop_min_delta);
-        if (!std::isfinite(mean_ce) && cfg_.abort_on_non_finite) {
+                              (!have_best || (best.eval_ce - mean_ce) > run_cfg.early_stop_min_delta);
+        if (!std::isfinite(mean_ce) && run_cfg.abort_on_non_finite) {
           throw std::runtime_error("non-finite loss");
         }
         if (improved) {
           capture_best(best, *model_, *opt_, step, mean_ce);
           have_best = true;
           waited = 0;
-        } else if (++waited >= cfg_.early_stop_patience) {
+        } else if (++waited >= run_cfg.early_stop_patience) {
           stop = true;
         }
       }
@@ -295,16 +346,17 @@ int Trainer::fit(TextDataset& train, TextDataset* valid, std::mt19937& rng) {
       break;
     }
 
-    if (cfg_.ckpt_every > 0 && step % cfg_.ckpt_every == 0 && !cfg_.checkpoint_path.empty()) {
-      model_->save(cfg_.checkpoint_path, opt_);
+    if (run_cfg.ckpt_every > 0 && step % run_cfg.ckpt_every == 0 && !run_cfg.checkpoint_path.empty()) {
+      model_->save(run_cfg.checkpoint_path, opt_);
     }
   }
 
+  const int last_epoch = epoch_at(last_step, run_cfg.steps_per_epoch);
   if (hit_min_loss) {
     model_->zero_grad();
     model_->train();
-    if (!cfg_.checkpoint_path.empty()) model_->save(cfg_.checkpoint_path, opt_);
-    log_line("min_loss step %d loss %.6f\n", last_step, stop_loss);
+    if (!run_cfg.checkpoint_path.empty()) model_->save(run_cfg.checkpoint_path, opt_);
+    log_line("epoch %d min_loss step %d loss %.6f\n", last_epoch, last_step, stop_loss);
     return last_step;
   }
 
@@ -316,9 +368,9 @@ int Trainer::fit(TextDataset& train, TextDataset* valid, std::mt19937& rng) {
       model_->zero_grad();
       model_->train();
     }
-    if (!cfg_.checkpoint_path.empty()) model_->save(cfg_.checkpoint_path, opt_);
-    log_line("early_stop step %d best_step %d best_eval_ce %.6f\n", last_step, best.step,
-             best.eval_ce);
+    if (!run_cfg.checkpoint_path.empty()) model_->save(run_cfg.checkpoint_path, opt_);
+    log_line("epoch %d early_stop step %d best_step %d best_eval_ce %.6f\n", last_epoch, last_step,
+             best.step, best.eval_ce);
   }
   return last_step;
 }

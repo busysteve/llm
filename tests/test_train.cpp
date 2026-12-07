@@ -201,6 +201,69 @@ void check_schedule() {
   one.max_steps = 1;
   CHECK(llm::learning_rate_at(one, 1) == one.learning_rate);
   CHECK(llm::learning_rate_at(one, 0) == one.learning_rate);
+
+  CHECK(llm::steps_per_epoch(100, 4, 1, 25) == 1);
+  CHECK(llm::steps_per_epoch(101, 4, 1, 25) == 2);
+  CHECK(llm::steps_per_epoch(1000, 4, 2, 25) == 5);
+  CHECK(llm::steps_per_epoch(1001, 4, 2, 25) == 6);
+  check_invalid([] { llm::steps_per_epoch(0, 4, 1, 25); }, "short corpus");
+  check_invalid([] { llm::steps_per_epoch(100, 0, 1, 25); }, "batch_size");
+  check_invalid([] { llm::steps_per_epoch(100, 4, 0, 25); }, "grad_accum_steps");
+  check_invalid([] { llm::steps_per_epoch(100, 4, 1, 0); }, "seq_len");
+
+  CHECK(llm::epoch_at(0, 10) == 1);
+  CHECK(llm::epoch_at(1, 10) == 1);
+  CHECK(llm::epoch_at(10, 10) == 1);
+  CHECK(llm::epoch_at(11, 10) == 2);
+  CHECK(llm::epoch_at(20, 10) == 2);
+  CHECK(llm::epoch_at(21, 10) == 3);
+  check_invalid([] { llm::epoch_at(1, 0); }, "steps_per_epoch");
+
+  // Constant after warmup through epochs 1..4 (steps 1..80), then linear anneal over epoch 5 (81..100).
+  llm::TrainConfig anneal;
+  anneal.learning_rate = 1e-3f;
+  anneal.min_lr = 1e-4f;
+  anneal.lr_schedule = llm::LrSchedule::ConstantAnneal;
+  anneal.warmup_steps = 10;
+  anneal.steps_per_epoch = 20;
+  anneal.max_steps = 100;
+  CHECK(llm::learning_rate_at(anneal, 0) == 0.f);
+  CHECK(llm::learning_rate_at(anneal, 5) == anneal.learning_rate * 0.5f);
+  CHECK(llm::learning_rate_at(anneal, 10) == anneal.learning_rate);
+  CHECK(llm::learning_rate_at(anneal, 40) == anneal.learning_rate);
+  CHECK(llm::learning_rate_at(anneal, 80) == anneal.learning_rate);
+  CHECK(llm::learning_rate_at(anneal, 81) < anneal.learning_rate);
+  CHECK(llm::learning_rate_at(anneal, 81) > anneal.min_lr);
+  const float anneal_mid = llm::learning_rate_at(anneal, 90);
+  CHECK(std::fabs(anneal_mid - 0.5f * (anneal.learning_rate + anneal.min_lr)) < 1e-7f);
+  CHECK(llm::learning_rate_at(anneal, 100) == anneal.min_lr);
+  CHECK(llm::learning_rate_at(anneal, 120) == anneal.min_lr);
+
+  // Single epoch with warmup: warmup 1..10, linear anneal 11..50.
+  llm::TrainConfig single_epoch = anneal;
+  single_epoch.warmup_steps = 10;
+  single_epoch.steps_per_epoch = 50;
+  single_epoch.max_steps = 50;
+  CHECK(llm::learning_rate_at(single_epoch, 10) == single_epoch.learning_rate);
+  const float single_mid = llm::learning_rate_at(single_epoch, 30);
+  CHECK(std::fabs(single_mid - 0.5f * (single_epoch.learning_rate + single_epoch.min_lr)) < 1e-7f);
+  CHECK(llm::learning_rate_at(single_epoch, 50) == single_epoch.min_lr);
+
+  // Warmup extending into the last epoch: warmup 1..30, linear anneal 31..40.
+  llm::TrainConfig long_warmup = anneal;
+  long_warmup.warmup_steps = 30;
+  long_warmup.steps_per_epoch = 20;
+  long_warmup.max_steps = 40;
+  CHECK(llm::learning_rate_at(long_warmup, 30) == long_warmup.learning_rate);
+  const float long_mid = llm::learning_rate_at(long_warmup, 35);
+  CHECK(std::fabs(long_mid - 0.5f * (long_warmup.learning_rate + long_warmup.min_lr)) < 1e-7f);
+  CHECK(llm::learning_rate_at(long_warmup, 40) == long_warmup.min_lr);
+
+  // Single-step run with ConstantAnneal keeps peak lr.
+  llm::TrainConfig anneal_one = one;
+  anneal_one.lr_schedule = llm::LrSchedule::ConstantAnneal;
+  anneal_one.steps_per_epoch = 1;
+  CHECK(llm::learning_rate_at(anneal_one, 1) == anneal_one.learning_rate);
 }
 
 void check_fit(nn::Context& ctx) {
@@ -252,6 +315,9 @@ void check_fit(nn::Context& ctx) {
   bad = cfg;
   bad.warmup_steps = -1;
   check_invalid([&] { llm::Trainer trainer(ctx, model, opt, bad); }, "warmup_steps");
+  bad = cfg;
+  bad.steps_per_epoch = -1;
+  check_invalid([&] { llm::Trainer trainer(ctx, model, opt, bad); }, "steps_per_epoch");
   bad = cfg;
   bad.learning_rate = std::numeric_limits<float>::quiet_NaN();
   check_invalid([&] { llm::Trainer trainer(ctx, model, opt, bad); }, "learning_rate");

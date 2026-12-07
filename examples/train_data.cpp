@@ -44,14 +44,20 @@ struct Options {
   int seq_len = 256;
   int batch = 4;
   int steps = 1000;
+  bool steps_set = false;
+  std::optional<int> epochs;
   int accum = 1;
   int warmup = 100;
   int log_every = 10;
   int early_stop = 0;
   int eval_every = 0;
+  bool eval_every_set = false;
   float valid_fraction = 0.1f;
   float min_loss = std::numeric_limits<float>::quiet_NaN();
   float lr = 3e-4f;
+  float min_lr = 3e-5f;
+  bool min_lr_set = false;
+  bool lr_anneal = false;
   int max_new_tokens = 80;
   float temperature = 0.8f;
   int top_k = 40;
@@ -156,6 +162,7 @@ void usage() {
       "  --seq-len N                default 256, at most the context cap\n"
       "  --batch N                  default 4\n"
       "  --steps N                  default 1000\n"
+      "  --epochs N                 train for N epochs instead of --steps\n"
       "  --accum N                  default 1\n"
       "  --warmup N                 default 100\n"
       "  --log-every N              default 10\n"
@@ -165,12 +172,15 @@ void usage() {
       "  --min-loss FLOAT           default off. Stop when a step's training\n"
       "                             loss is at or below FLOAT and keep that\n"
       "                             step.\n"
-      "  --eval-every N             default 0, or min(50, --steps) when\n"
+      "  --eval-every N             default 0, or min(50, total steps) when\n"
       "                             --early-stop is positive\n"
       "  --valid-fraction FLOAT     default 0.1. Fraction of tokens held\n"
       "                             out as whole files. Used when\n"
       "                             --early-stop is positive.\n"
       "  --lr FLOAT                 default 3e-4\n"
+      "  --min-lr FLOAT             default one tenth of --lr\n"
+      "  --lr-anneal                hold --lr constant after warmup until the last\n"
+      "                             epoch, then linearly anneal to --min-lr\n"
       "  --prompt TEXT              default: opening of the first book,\n"
       "                             or of the stdin document. With --chatml,\n"
       "                             the first user turn plus the assistant head.\n"
@@ -182,9 +192,9 @@ void usage() {
       "  --resume                   continue --out. Requires the saved tokenizer,\n"
       "                             tokens.bin, tokens.meta, and model.bin.\n"
       "  --lr-new                   with --resume, start the learning-rate\n"
-      "                             schedule at step 1. --lr, --warmup, and\n"
-      "                             --steps apply to that schedule. The AdamW\n"
-      "                             step is kept.\n"
+      "                             schedule at step 1. --lr, --min-lr, --warmup,\n"
+      "                             --lr-anneal, and --steps/--epochs apply to that\n"
+      "                             schedule. The AdamW step is kept.\n"
       "  --reuse-tokens             restart training on the tokens in --out.\n"
       "                             Requires the saved tokenizer, tokens.bin, and\n"
       "                             tokens.meta. Does not load model.bin.\n"
@@ -281,7 +291,10 @@ Options parse(int argc, char** argv) {
     else if (flag == "--vocab") opt.vocab = need_int(i, argc, argv);
     else if (flag == "--seq-len") opt.seq_len = need_int(i, argc, argv);
     else if (flag == "--batch") opt.batch = need_int(i, argc, argv);
-    else if (flag == "--steps") opt.steps = need_int(i, argc, argv);
+    else if (flag == "--steps") {
+      opt.steps = need_int(i, argc, argv);
+      opt.steps_set = true;
+    } else if (flag == "--epochs") opt.epochs = need_int(i, argc, argv);
     else if (flag == "--accum") opt.accum = need_int(i, argc, argv);
     else if (flag == "--warmup") opt.warmup = need_int(i, argc, argv);
     else if (flag == "--log-every") opt.log_every = need_int(i, argc, argv);
@@ -294,6 +307,10 @@ Options parse(int argc, char** argv) {
       eval_every_set = true;
     } else if (flag == "--valid-fraction") opt.valid_fraction = need_float(i, argc, argv);
     else if (flag == "--lr") opt.lr = need_float(i, argc, argv);
+    else if (flag == "--min-lr") {
+      opt.min_lr = need_float(i, argc, argv);
+      opt.min_lr_set = true;
+    } else if (flag == "--lr-anneal") opt.lr_anneal = true;
     else if (flag == "--prompt") opt.prompt = need(i, argc, argv);
     else if (flag == "--max-new-tokens") opt.max_new_tokens = need_int(i, argc, argv);
     else if (flag == "--temperature") opt.temperature = need_float(i, argc, argv);
@@ -315,15 +332,26 @@ Options parse(int argc, char** argv) {
   if (opt.seq_len < 1) throw std::runtime_error("seq_len");
   if (opt.batch < 1) throw std::runtime_error("batch");
   if (opt.steps < 1) throw std::runtime_error("steps");
+  if (opt.epochs) {
+    if (*opt.epochs < 1 || opt.steps_set) throw std::runtime_error("epochs");
+  }
   if (opt.accum < 1) throw std::runtime_error("accum");
   if (opt.warmup < 0) throw std::runtime_error("warmup");
   if (opt.log_every < 0) throw std::runtime_error("log_every");
   if (opt.lr < 0.f) throw std::runtime_error("lr");
+  if (opt.min_lr_set) {
+    if (!std::isfinite(opt.min_lr) || opt.min_lr < 0.f || opt.min_lr > opt.lr) {
+      throw std::runtime_error("min_lr");
+    }
+  } else {
+    opt.min_lr = opt.lr * 0.1f;
+  }
   if (opt.max_new_tokens < 1) throw std::runtime_error("max_new_tokens");
   if (opt.temperature < 0.f) throw std::runtime_error("temperature");
   if (opt.top_k < 0) throw std::runtime_error("top_k");
   if (!(opt.top_p > 0.f && opt.top_p <= 1.f)) throw std::runtime_error("top_p");
-  if (!eval_every_set) {
+  opt.eval_every_set = eval_every_set;
+  if (!eval_every_set && !opt.epochs) {
     opt.eval_every = (opt.early_stop > 0 && opt.steps > 0) ? std::min(opt.steps, 50) : 0;
   }
   if (opt.early_stop < 0) throw std::runtime_error("early_stop");
@@ -333,9 +361,11 @@ Options parse(int argc, char** argv) {
   if (!std::isfinite(opt.valid_fraction) || opt.valid_fraction <= 0.f || opt.valid_fraction >= 1.f) {
     throw std::runtime_error("valid_fraction");
   }
-  if (opt.early_stop > 0 && opt.steps > 0 &&
-      (opt.eval_every < 1 || opt.eval_every > opt.steps)) {
-    throw std::runtime_error("eval_every");
+  if (opt.early_stop > 0) {
+    if (eval_every_set && opt.eval_every < 1) throw std::runtime_error("eval_every");
+    if (!opt.epochs && opt.steps > 0 && (opt.eval_every < 1 || opt.eval_every > opt.steps)) {
+      throw std::runtime_error("eval_every");
+    }
   }
   if (opt.lr_new && !opt.resume) throw std::runtime_error("lr-new");
   if (opt.tokenize_only && (opt.resume || opt.reuse_tokens)) {
@@ -468,12 +498,15 @@ std::string default_prompt(const std::string& text, bool chatml) {
   return llm::chatml_prompt(llm::parse_chatml(text).first_user);
 }
 
-void report_pass(int64_t tokens, int batch, int seq) {
-  if (tokens < 1 || batch < 1 || seq < 1) return;
-  const int64_t per = static_cast<int64_t>(batch) * static_cast<int64_t>(seq);
-  const int64_t steps = (tokens + per - 1) / per;
-  std::fprintf(stderr, "one pass is %lld steps at batch %d seq %d\n",
-               static_cast<long long>(steps), batch, seq);
+void report_pass(int64_t tokens, int batch, int accum, int seq) {
+  if (tokens < 1 || batch < 1 || accum < 1 || seq < 1) return;
+  const int steps = llm::steps_per_epoch(tokens, batch, accum, seq);
+  if (accum > 1) {
+    std::fprintf(stderr, "one pass is %d steps at batch %d accum %d seq %d\n", steps, batch, accum,
+                 seq);
+  } else {
+    std::fprintf(stderr, "one pass is %d steps at batch %d seq %d\n", steps, batch, seq);
+  }
 }
 
 nn::TransformerConfig preset_config(const std::string& name, int vocab) {
@@ -685,32 +718,43 @@ int main(int argc, char** argv) {
         tok = std::move(trained);
       }
 
-      const auto encode_books = [&](const llm::TokenBatchSink& emit) {
+      const auto encode_books = [&](const llm::TokenBatchSink& emit,
+                                    int64_t* usable_out = nullptr) {
         llm::EncodeOptions encode_opt;
         encode_opt.add_bos = tok->add_bos_default();
         encode_opt.add_eos = true;
+        const int64_t min_doc = static_cast<int64_t>(opt.seq_len) + 1;
         for (std::string& book : books) {
-          if (bpe) bpe->encode_chunks(book, encode_opt, emit);
-          else emit(tok->encode(book, encode_opt));
+          int64_t doc_tokens = 0;
+          const auto forward = [&](const std::vector<int32_t>& part) {
+            emit(part);
+            doc_tokens += static_cast<int64_t>(part.size());
+          };
+          if (bpe) bpe->encode_chunks(book, encode_opt, forward);
+          else forward(tok->encode(book, encode_opt));
+          if (usable_out != nullptr && doc_tokens >= min_doc) *usable_out += doc_tokens;
           std::string().swap(book);
         }
       };
       if (opt.tokenize_only) {
         model_config(opt, tok->vocab_size());
         const int64_t min_tokens = static_cast<int64_t>(opt.seq_len) + 1;
+        int64_t usable_count = 0;
         const auto produce = [&](const llm::TokenBatchSink& emit) {
           int64_t count = 0;
-          encode_books([&](const std::vector<int32_t>& part) {
-            emit(part);
-            count += static_cast<int64_t>(part.size());
-          });
+          encode_books(
+              [&](const std::vector<int32_t>& part) {
+                emit(part);
+                count += static_cast<int64_t>(part.size());
+              },
+              &usable_count);
           // Save the tokenizer before the staged token stream replaces any previous files.
           if (count >= min_tokens) save_tokenizer();
         };
         const int64_t count = llm::write_token_batches(bin_path, meta_path, tok->vocab_size(),
                                                        min_tokens, produce);
         std::fprintf(stderr, "encoded %lld tokens\n", static_cast<long long>(count));
-        report_pass(count, opt.batch, opt.seq_len);
+        report_pass(usable_count > 0 ? usable_count : count, opt.batch, opt.accum, opt.seq_len);
         std::fprintf(stderr, "saved %s\n", saved_tok_path.string().c_str());
         std::fprintf(stderr, "tokenize only\n");
         return 0;
@@ -730,25 +774,23 @@ int main(int argc, char** argv) {
 
     std::vector<int32_t> train_ids;
     std::vector<int32_t> valid_ids;
-    int64_t trained_tokens = 0;
+    size_t holdout_train_size = 0;
+    size_t holdout_valid_size = 0;
+    size_t holdout_train_files = 0;
+    size_t holdout_valid_files = 0;
     if (opt.early_stop > 0) {
       if (opt.seq_len < 1) throw std::runtime_error("seq_len");
       const std::vector<int32_t>& source = keep_tokens ? resume_tokens->ids() : ids;
       const llm::TokenHoldout held =
           llm::holdout_documents(source, opt.seq_len, opt.valid_fraction, tok->eos_id());
-      std::fprintf(stderr, "holdout train=%zu valid=%zu files=%zu+%zu early_stop=%d eval_every=%d\n",
-                   held.train.size(), held.valid.size(), held.train_files, held.valid_files,
-                   opt.early_stop, opt.eval_every);
-      trained_tokens = static_cast<int64_t>(held.train.size());
+      holdout_train_size = held.train.size();
+      holdout_valid_size = held.valid.size();
+      holdout_train_files = held.train_files;
+      holdout_valid_files = held.valid_files;
       train_ids = held.train;
       valid_ids = held.valid;
       resume_tokens.reset();
-    } else if (keep_tokens) {
-      trained_tokens = resume_tokens->numel();
-    } else {
-      trained_tokens = static_cast<int64_t>(ids.size());
     }
-    report_pass(trained_tokens, opt.batch, opt.seq_len);
 
     if (!keep_tokens) {
       save_tokenizer();
@@ -781,14 +823,41 @@ int main(int argc, char** argv) {
         file_data.emplace(bin_path, meta_path, tok->eos_id());
         train_data = &*file_data;
       }
-      {
-        const int64_t usable = train_data->usable_starts(opt.seq_len);
-        const size_t skipped = train_data->skipped_documents(opt.seq_len);
-        if (skipped > 0) {
-          std::fprintf(stderr, "warning: skipped %zu document(s) shorter than seq_len+1 (%d)\n",
-                       skipped, opt.seq_len + 1);
+      const int64_t usable = train_data->usable_starts(opt.seq_len);
+      const int64_t usable_tokens = train_data->usable_tokens(opt.seq_len);
+      const size_t skipped = train_data->skipped_documents(opt.seq_len);
+      if (skipped > 0) {
+        std::fprintf(stderr, "warning: skipped %zu document(s) shorter than seq_len+1 (%d)\n",
+                     skipped, opt.seq_len + 1);
+      }
+      if (usable < 1 || usable_tokens < 1) throw std::runtime_error("short corpus");
+
+      const int spe = llm::steps_per_epoch(usable_tokens, opt.batch, opt.accum, opt.seq_len);
+      int total_steps = opt.steps;
+      if (opt.epochs) {
+        const int64_t want = static_cast<int64_t>(*opt.epochs) * static_cast<int64_t>(spe);
+        if (want > static_cast<int64_t>(std::numeric_limits<int>::max())) {
+          throw std::runtime_error("epochs");
         }
-        if (usable < 1) throw std::runtime_error("short corpus");
+        total_steps = static_cast<int>(want);
+      }
+      int eval_every = opt.eval_every;
+      if (!opt.eval_every_set) {
+        eval_every = (opt.early_stop > 0 && total_steps > 0) ? std::min(total_steps, 50) : 0;
+      }
+      if (opt.early_stop > 0 && total_steps > 0 &&
+          (eval_every < 1 || eval_every > total_steps)) {
+        throw std::runtime_error("eval_every");
+      }
+      if (opt.early_stop > 0) {
+        std::fprintf(stderr, "holdout train=%zu valid=%zu files=%zu+%zu early_stop=%d eval_every=%d\n",
+                     holdout_train_size, holdout_valid_size, holdout_train_files, holdout_valid_files,
+                     opt.early_stop, eval_every);
+      }
+      report_pass(usable_tokens, opt.batch, opt.accum, opt.seq_len);
+      if (opt.epochs) {
+        std::fprintf(stderr, "epochs %d (%d steps, %d steps/epoch)\n", *opt.epochs, total_steps,
+                     spe);
       }
 
       nn::Context ctx;
@@ -814,10 +883,10 @@ int main(int argc, char** argv) {
         optimizer = &*fresh_opt;
       }
 
-      // --steps is the total schedule length. A finished checkpoint is left as it is.
+      // --steps / --epochs sets the total schedule length. A finished checkpoint is left as it is.
       // --lr-new starts a new schedule at step 1 and still trains.
       const bool restart_lr = opt.resume && opt.lr_new;
-      const bool train_more = !opt.resume || restart_lr || done < static_cast<uint64_t>(opt.steps);
+      const bool train_more = !opt.resume || restart_lr || done < static_cast<uint64_t>(total_steps);
       if (train_more) {
         if (spec_set(opt)) {
           std::fprintf(stderr,
@@ -837,22 +906,24 @@ int main(int argc, char** argv) {
         }
         llm::TrainConfig cfg;
         cfg.learning_rate = opt.lr;
-        cfg.min_lr = opt.lr * 0.1f;
+        cfg.min_lr = opt.min_lr;
+        cfg.lr_schedule = opt.lr_anneal ? llm::LrSchedule::ConstantAnneal : llm::LrSchedule::Cosine;
+        cfg.steps_per_epoch = spe;
         cfg.weight_decay = 0.1f;
         cfg.batch_size = opt.batch;
         cfg.seq_len = opt.seq_len;
-        cfg.max_steps = opt.steps;
+        cfg.max_steps = total_steps;
         cfg.start_step = restart_lr ? 1 : static_cast<int>(done) + 1;
         cfg.grad_accum_steps = opt.accum;
         cfg.warmup_steps = opt.warmup;
         cfg.log_every = opt.log_every;
         cfg.eval_every = 0;
-        cfg.ckpt_every = opt.steps >= 500 ? 500 : 0;
+        cfg.ckpt_every = total_steps >= 500 ? 500 : 0;
         cfg.checkpoint_path = model_path;
         cfg.min_loss = opt.min_loss;
         cfg.stop_flag = &g_stop;
         if (opt.early_stop > 0) {
-          cfg.eval_every = opt.eval_every;
+          cfg.eval_every = eval_every;
           cfg.eval_batches = 20;
           cfg.early_stop_patience = opt.early_stop;
         }
@@ -872,7 +943,7 @@ int main(int argc, char** argv) {
             opt.early_stop > 0 && cfg.eval_every > 0 &&
             ((cfg.start_step - 1) / cfg.eval_every) < (last_step / cfg.eval_every);
         const bool already_saved =
-            g_stop != 0 || last_step < opt.steps || eval_ran ||
+            g_stop != 0 || last_step < total_steps || eval_ran ||
             (cfg.ckpt_every > 0 && last_step % cfg.ckpt_every == 0);
         // Skip the second write when fit already saved the final checkpoint.
         if (!already_saved) model->save(model_path, optimizer);
@@ -880,7 +951,7 @@ int main(int argc, char** argv) {
         saved_model = true;
       } else {
         std::fprintf(stderr, "resume step %llu reached steps %d\n",
-                     static_cast<unsigned long long>(done), opt.steps);
+                     static_cast<unsigned long long>(done), total_steps);
       }
     }
     if (saved_model) std::fprintf(stderr, "saved %s\n", model_path.string().c_str());

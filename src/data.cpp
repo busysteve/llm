@@ -137,11 +137,13 @@ void TextDataset::build_starts(int seq_len) {
   if (cached_seq_ == seq_len) return;
   starts_.clear();
   n_starts_ = 0;
+  usable_tokens_ = 0;
   skipped_docs_ = 0;
   cached_seq_ = seq_len;
   if (seq_len < 1 || numel_ < static_cast<int64_t>(seq_len) + 1) return;
   if (eos_id_ < 0) {
     n_starts_ = numel_ - static_cast<int64_t>(seq_len);
+    usable_tokens_ = numel_;
     return;
   }
   int64_t doc = 0;
@@ -150,10 +152,12 @@ void TextDataset::build_starts(int seq_len) {
     if (!boundary) continue;
     if (doc >= numel_) break;
     const int64_t end = i == numel_ ? numel_ - 1 : i;
-    const int64_t count = (end - doc + 1) - static_cast<int64_t>(seq_len);
+    const int64_t doc_len = end - doc + 1;
+    const int64_t count = doc_len - static_cast<int64_t>(seq_len);
     if (count > 0) {
       starts_.push_back(StartSpan{doc, n_starts_, count});
       n_starts_ += count;
+      usable_tokens_ += doc_len;
     } else {
       ++skipped_docs_;
     }
@@ -165,6 +169,12 @@ int64_t TextDataset::usable_starts(int seq_len) {
   if (seq_len < 1) throw std::invalid_argument("seq_len");
   build_starts(seq_len);
   return n_starts_;
+}
+
+int64_t TextDataset::usable_tokens(int seq_len) {
+  if (seq_len < 1) throw std::invalid_argument("seq_len");
+  build_starts(seq_len);
+  return usable_tokens_;
 }
 
 size_t TextDataset::skipped_documents(int seq_len) {
