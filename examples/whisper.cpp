@@ -4,14 +4,20 @@
 #include "nn/context.hpp"
 
 #include <cerrno>
+#include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <deque>
 #include <exception>
+#include <fcntl.h>
 #include <fstream>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -20,22 +26,30 @@ namespace {
 void usage() {
   std::fputs(
       "usage: whisper --model DIR [FILE.wav] [options]\n"
+      "       whisper --model DIR --stream [options]\n"
       "       whisper self-test\n"
       "\n"
       "DIR is a converted Whisper directory from hf import (config.json,\n"
       "tokenizer.json, model.bin) or a Hugging Face Whisper snapshot\n"
       "(model.safetensors or model.safetensors.index.json). When FILE.wav is\n"
       "omitted (or -), raw signed 16-bit little-endian PCM (s16le) is read from\n"
-      "stdin by default (16000 Hz mono). The transcript is written to stdout.\n"
+      "stdin by default (16000 Hz mono). With --stream (or any pause flag),\n"
+      "whisper watches the raw audio stream for pauses and triggers --task on\n"
+      "each utterance, flushing one line per utterance to stdout.\n"
       "self-test builds a one-layer snapshot and checks it.\n"
       "\n"
       "  --model DIR\n"
-      "  --rate N               sample rate for raw s16le input (default 16000)\n"
-      "  --channels N           channels for raw s16le input, 1 or 2 (default 1)\n"
-      "  --raw                  treat FILE as raw s16le instead of WAV\n"
-      "  --language CODE        default en, or auto\n"
+      "  --stream                  detect pauses in streamed raw s16le audio\n"
+      "  --pause-ms N              silence length to trigger --task (default 800)\n"
+      "  --silence-threshold FLOAT RMS threshold in (0, 1] (default 0.015)\n"
+      "  --min-speech-ms N         minimum voiced audio to trigger (default 250)\n"
+      "  --max-utterance-ms N      max buffered utterance length (default 30000)\n"
+      "  --rate N                  sample rate for raw s16le input (default 16000)\n"
+      "  --channels N              channels for raw s16le input, 1 or 2 (default 1)\n"
+      "  --raw                     treat FILE as raw s16le instead of WAV\n"
+      "  --language CODE           default en, or auto\n"
       "  --task transcribe|translate\n"
-      "  --max-new-tokens N     0 uses the remaining decoder positions\n",
+      "  --max-new-tokens N        0 uses the remaining decoder positions\n",
       stderr);
 }
 
@@ -56,6 +70,16 @@ int parse_int(const std::string& text, int min_v, int max_v, const char* reason)
     throw std::runtime_error(reason);
   }
   return static_cast<int>(value);
+}
+
+float parse_float(const std::string& text, const char* reason) {
+  char* end = nullptr;
+  errno = 0;
+  const float value = std::strtof(text.c_str(), &end);
+  if (errno == ERANGE || end == text.c_str() || (end && *end != '\0') || !std::isfinite(value)) {
+    throw std::runtime_error(reason);
+  }
+  return value;
 }
 
 std::vector<unsigned char> read_stdin() {
@@ -93,13 +117,9 @@ bool looks_like_wav(const std::vector<unsigned char>& bytes) {
          bytes[8] == 'W' && bytes[9] == 'A' && bytes[10] == 'V' && bytes[11] == 'E';
 }
 
-llm::speech::Wave decode_raw_s16le(const std::vector<unsigned char>& pcm, int rate, int channels) {
+void decode_s16le_frames(const unsigned char* pcm, size_t frames, int channels, std::vector<float>& out) {
   const size_t align = static_cast<size_t>(channels) * 2u;
-  if (pcm.empty() || pcm.size() % align != 0) throw std::runtime_error("wav");
-  const size_t frames = pcm.size() / align;
-  llm::speech::Wave wave;
-  wave.sample_rate = rate;
-  wave.samples.resize(frames);
+  out.resize(frames);
   for (size_t i = 0; i < frames; ++i) {
     float sum = 0.f;
     for (int c = 0; c < channels; ++c) {
@@ -108,9 +128,122 @@ llm::speech::Wave decode_raw_s16le(const std::vector<unsigned char>& pcm, int ra
                                                (static_cast<uint16_t>(pcm[off + 1u]) << 8));
       sum += static_cast<float>(sample) / 32768.f;
     }
-    wave.samples[i] = sum / static_cast<float>(channels);
+    out[i] = sum / static_cast<float>(channels);
   }
+}
+
+llm::speech::Wave decode_raw_s16le(const std::vector<unsigned char>& pcm, int rate, int channels) {
+  const size_t align = static_cast<size_t>(channels) * 2u;
+  if (pcm.empty() || pcm.size() % align != 0) throw std::runtime_error("wav");
+  llm::speech::Wave wave;
+  wave.sample_rate = rate;
+  decode_s16le_frames(pcm.data(), pcm.size() / align, channels, wave.samples);
   return wave;
+}
+
+std::string trim_ascii(std::string text) {
+  auto is_ws = [](unsigned char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
+  size_t begin = 0;
+  while (begin < text.size() && is_ws(static_cast<unsigned char>(text[begin]))) ++begin;
+  size_t end = text.size();
+  while (end > begin && is_ws(static_cast<unsigned char>(text[end - 1]))) --end;
+  return text.substr(begin, end - begin);
+}
+
+void validate_whisper_cfg(const llm::whisper::Config& cfg) {
+  if (cfg.task != "transcribe" && cfg.task != "translate") throw std::invalid_argument("task");
+  if (cfg.max_new_tokens < 0) throw std::invalid_argument("max_new_tokens");
+  if (cfg.language != "auto") {
+    if (cfg.language.size() < 2 || cfg.language.size() > 3) throw std::invalid_argument("language");
+    for (char c : cfg.language) {
+      if (c < 'a' || c > 'z') throw std::invalid_argument("language");
+    }
+  }
+}
+
+void run_stream(llm::whisper::Model& model, const llm::whisper::Config& cfg,
+                const llm::whisper::StreamConfig& stream_cfg, int fd, int channels) {
+  llm::whisper::PauseDetector detector(stream_cfg);
+  std::mutex mu;
+  std::condition_variable cv;
+  std::deque<llm::speech::Wave> queue;
+  bool done = false;
+  std::exception_ptr reader_error;
+
+  std::thread reader([&] {
+    try {
+      const size_t align = static_cast<size_t>(channels) * 2u;
+      std::vector<unsigned char> carry;
+      std::vector<unsigned char> chunk;
+      std::vector<float> samples;
+      unsigned char buf[4096];
+      for (;;) {
+        ssize_t n;
+        do {
+          n = ::read(fd, buf, sizeof(buf));
+        } while (n < 0 && errno == EINTR);
+        if (n < 0) throw std::runtime_error("io");
+        if (n == 0) break;
+        chunk.clear();
+        if (!carry.empty()) {
+          chunk.insert(chunk.end(), carry.begin(), carry.end());
+          carry.clear();
+        }
+        chunk.insert(chunk.end(), buf, buf + n);
+        const size_t frames = chunk.size() / align;
+        const size_t consumed = frames * align;
+        if (consumed < chunk.size()) {
+          carry.assign(chunk.begin() + static_cast<std::ptrdiff_t>(consumed), chunk.end());
+        }
+        if (frames == 0) continue;
+        decode_s16le_frames(chunk.data(), frames, channels, samples);
+        std::vector<llm::speech::Wave> ready = detector.push(samples.data(), samples.size());
+        if (!ready.empty()) {
+          std::lock_guard<std::mutex> lock(mu);
+          for (llm::speech::Wave& wave : ready) queue.push_back(std::move(wave));
+          cv.notify_one();
+        }
+      }
+      if (std::optional<llm::speech::Wave> last = detector.flush()) {
+        std::lock_guard<std::mutex> lock(mu);
+        queue.push_back(std::move(*last));
+      }
+    } catch (...) {
+      std::lock_guard<std::mutex> lock(mu);
+      reader_error = std::current_exception();
+    }
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      done = true;
+    }
+    cv.notify_one();
+  });
+
+  std::exception_ptr main_error;
+  try {
+    for (;;) {
+      llm::speech::Wave wave;
+      {
+        std::unique_lock<std::mutex> lock(mu);
+        cv.wait(lock, [&] { return !queue.empty() || done; });
+        if (queue.empty()) {
+          if (reader_error) std::rethrow_exception(reader_error);
+          break;
+        }
+        wave = std::move(queue.front());
+        queue.pop_front();
+      }
+      const std::string text = trim_ascii(model.transcribe(wave, cfg));
+      if (!text.empty()) {
+        std::puts(text.c_str());
+        std::fflush(stdout);
+      }
+    }
+  } catch (...) {
+    main_error = std::current_exception();
+  }
+  reader.join();
+  if (main_error) std::rethrow_exception(main_error);
 }
 
 }  // namespace
@@ -140,8 +273,10 @@ int main(int argc, char** argv) {
     std::string model;
     std::string input;
     llm::whisper::Config cfg;
+    llm::whisper::StreamConfig stream_cfg;
     bool saw_model = false;
     bool force_raw = false;
+    bool stream_mode = false;
     bool saw_rate = false;
     bool saw_channels = false;
     int rate = llm::whisper::kSampleRate;
@@ -151,6 +286,20 @@ int main(int argc, char** argv) {
       if (flag == "--model") {
         model = need(i, argc, argv);
         saw_model = true;
+      } else if (flag == "--stream") {
+        stream_mode = true;
+      } else if (flag == "--pause-ms") {
+        stream_cfg.pause_ms = parse_int(need(i, argc, argv), 1, 600000, "pause_ms");
+        stream_mode = true;
+      } else if (flag == "--silence-threshold") {
+        stream_cfg.silence_threshold = parse_float(need(i, argc, argv), "silence_threshold");
+        stream_mode = true;
+      } else if (flag == "--min-speech-ms") {
+        stream_cfg.min_speech_ms = parse_int(need(i, argc, argv), 1, 600000, "min_speech_ms");
+        stream_mode = true;
+      } else if (flag == "--max-utterance-ms") {
+        stream_cfg.max_utterance_ms = parse_int(need(i, argc, argv), 1, 600000, "max_utterance_ms");
+        stream_mode = true;
       } else if (flag == "--rate") {
         rate = parse_int(need(i, argc, argv), 1, std::numeric_limits<int>::max(), "rate");
         saw_rate = true;
@@ -180,7 +329,30 @@ int main(int argc, char** argv) {
       usage();
       return 2;
     }
+    validate_whisper_cfg(cfg);
     const bool from_stdin = input.empty() || input == "-";
+    if (stream_mode) {
+      if (!from_stdin && !force_raw) throw std::runtime_error("--stream");
+      stream_cfg.sample_rate = rate;
+      // Validate stream_cfg before loading weights.
+      static_cast<void>(llm::whisper::PauseDetector(stream_cfg));
+      int fd = STDIN_FILENO;
+      struct FdCloser {
+        int fd = -1;
+        ~FdCloser() {
+          if (fd >= 0) ::close(fd);
+        }
+      } owned;
+      if (!from_stdin) {
+        fd = ::open(input.c_str(), O_RDONLY);
+        if (fd < 0) throw std::runtime_error("wav");
+        owned.fd = fd;
+      }
+      nn::Context ctx;
+      const std::unique_ptr<llm::whisper::Model> loaded = llm::whisper::Model::load(ctx, model);
+      run_stream(*loaded, cfg, stream_cfg, fd, channels);
+      return 0;
+    }
     if (!from_stdin && !force_raw && (saw_rate || saw_channels)) {
       throw std::runtime_error(saw_rate ? "rate" : "channels");
     }

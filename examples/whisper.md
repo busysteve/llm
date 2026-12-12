@@ -40,6 +40,17 @@ arecord -f S16_LE -r 16000 -c 1 -t raw -d 4 | ./build/whisper --model whisper.mo
 ffmpeg -i take.wav -f s16le -ac 1 -ar 16000 - 2>/dev/null | ./build/whisper --model whisper.model
 ```
 
+## Streaming with pause detection
+
+Pass `--stream` (or any pause flag) to keep `whisper` running on a continuous raw `s16le` stream. It buffers incoming speech on a background reader thread, detects pauses when frame RMS stays below `--silence-threshold` for `--pause-ms` milliseconds, triggers the configured `--task` (`transcribe` or `translate`) on each utterance, and flushes one line per utterance to stdout.
+
+```bash
+arecord -f S16_LE -r 16000 -c 1 -t raw | ./build/whisper --model whisper.model --stream
+arecord -f S16_LE -r 16000 -c 1 -t raw | ./build/whisper --model whisper.model --stream --task translate --language auto --pause-ms 700
+```
+
+`--pause-ms` defaults to `800`, `--silence-threshold` defaults to `0.015`, `--min-speech-ms` defaults to `250`, and `--max-utterance-ms` defaults to `30000`. Passing `--raw FILE --stream` runs the same pause detector over a raw `s16le` file.
+
 When a file path is given without `--raw`, the file is PCM16 mono or stereo WAV, read by `speech::read_wav`. Samples are resampled to 16 kHz. Each window holds `160 * 2 * max_source_positions` samples (480000 for the official 1500-frame encoder) and is zero-padded before a 400-point FFT with hop 160. Decoding is greedy. The window transcripts are joined, and one leading space is removed. Encoder self-attention and decoder self-attention run on the device. Cross-attention scores for each new token run on the host, so a large snapshot spends most of a 30 second window there.
 
 `self-test` sets the context activation dtype to float32, then checks that 640 samples of silence transcribe as `hi`.

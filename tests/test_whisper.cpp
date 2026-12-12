@@ -324,10 +324,71 @@ void test_no_k_bias_and_wsp1(nn::Context& ctx) {
   std::filesystem::remove_all(dir);
 }
 
+void test_pause_detector() {
+  llm::whisper::StreamConfig cfg;
+  cfg.sample_rate = 16000;
+  cfg.silence_threshold = 0.05f;
+  cfg.pause_ms = 200;
+  cfg.min_speech_ms = 100;
+  cfg.pre_roll_ms = 40;
+  cfg.max_utterance_ms = 1000;
+  llm::whisper::PauseDetector det(cfg);
+
+  auto make_tone = [](int ms, float amp) {
+    const size_t n = static_cast<size_t>(16 * ms);
+    std::vector<float> buf(n);
+    for (size_t i = 0; i < n; ++i) {
+      buf[i] = amp * std::sin(2.f * 3.14159265f * 440.f * static_cast<float>(i) / 16000.f);
+    }
+    return buf;
+  };
+  auto make_silence = [](int ms) { return std::vector<float>(static_cast<size_t>(16 * ms), 0.f); };
+
+  // Leading silence + short click (40 ms < 100 ms min_speech_ms) + pause -> must not trigger.
+  CHECK(det.push(make_silence(100).data(), 1600).empty());
+  CHECK(det.push(make_tone(40, 0.5f).data(), 640).empty());
+  CHECK(det.push(make_silence(300).data(), 4800).empty());
+
+  // First real utterance (300 ms) + 200 ms pause -> emits 1 utterance with pre-roll.
+  CHECK(det.push(make_tone(300, 0.5f).data(), 4800).empty());
+  const std::vector<llm::speech::Wave> first = det.push(make_silence(200).data(), 3200);
+  CHECK(first.size() == 1);
+  CHECK(first[0].sample_rate == 16000);
+  // Pre-roll (40 ms) + speech (300 ms) + kept tail (40 ms) = 380 ms = 6080 samples.
+  CHECK(first[0].samples.size() == 6080u);
+
+  // Second utterance fed in odd-sized chunks, flushed on EOF.
+  const std::vector<float> second_tone = make_tone(200, 0.4f);
+  CHECK(det.push(second_tone.data(), 1000).empty());
+  CHECK(det.push(second_tone.data() + 1000, second_tone.size() - 1000).empty());
+  const std::optional<llm::speech::Wave> flushed = det.flush();
+  CHECK(flushed.has_value());
+  CHECK(flushed->samples.size() == 3200u);
+  CHECK(!det.flush().has_value());
+
+  // Continuous speech exceeding max_utterance_ms (1000 ms) forces an emission without a pause.
+  const std::vector<float> long_tone = make_tone(1100, 0.5f);
+  const std::vector<llm::speech::Wave> forced = det.push(long_tone.data(), long_tone.size());
+  CHECK(forced.size() == 1);
+  CHECK(forced[0].samples.size() == 16000u);
+
+  // Invalid configs throw std::invalid_argument.
+  bool saw_bad = false;
+  try {
+    llm::whisper::StreamConfig bad = cfg;
+    bad.silence_threshold = 0.f;
+    llm::whisper::PauseDetector unused(bad);
+  } catch (const std::invalid_argument&) {
+    saw_bad = true;
+  }
+  CHECK(saw_bad);
+}
+
 }  // namespace
 
 void run_whisper_tests() {
   test_mel();
+  test_pause_detector();
   nn::Context ctx;
   llm::whisper::self_test(ctx);
   test_no_k_bias_and_wsp1(ctx);

@@ -2,9 +2,12 @@
 
 #include "llm/speech.hpp"
 
+#include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -70,6 +73,50 @@ class Model {
   struct Impl;
   explicit Model(std::unique_ptr<Impl> impl);
   std::unique_ptr<Impl> impl_;
+};
+
+// Pause-based utterance segmenter for streamed mono audio.
+struct StreamConfig {
+  int sample_rate = kSampleRate;
+  // Frame RMS energy threshold in (0, 1] separating speech from silence.
+  float silence_threshold = 0.015f;
+  // Consecutive silence duration (ms) that closes an utterance.
+  int pause_ms = 800;
+  // Minimum voiced duration (ms) required to emit an utterance.
+  int min_speech_ms = 250;
+  // Audio kept before speech onset (ms) so leading consonants are not clipped.
+  int pre_roll_ms = 200;
+  // Maximum buffered utterance length (ms) before forcing a flush.
+  int max_utterance_ms = 30000;
+};
+
+class PauseDetector {
+ public:
+  explicit PauseDetector(StreamConfig cfg = {});
+
+  // Feed mono samples in [-1, 1]. Returns zero or more completed utterances.
+  std::vector<speech::Wave> push(const float* samples, size_t count);
+
+  // Flush any remaining spoken audio at end-of-stream.
+  std::optional<speech::Wave> flush();
+
+ private:
+  void process_frame(const float* frame, std::vector<speech::Wave>& out);
+  void emit_if_voiced(std::vector<speech::Wave>& out, int trim_silence_frames);
+  void reset_utterance();
+
+  StreamConfig cfg_;
+  int frame_samples_ = 0;
+  int pause_frames_ = 0;
+  int min_speech_frames_ = 0;
+  int pre_roll_frames_ = 0;
+  size_t max_utterance_samples_ = 0;
+  bool speaking_ = false;
+  int voiced_frames_ = 0;
+  int silence_frames_ = 0;
+  std::vector<float> pending_;
+  std::deque<std::vector<float>> pre_roll_;
+  std::vector<float> utterance_;
 };
 
 // Sets the context activation dtype to float32, writes a one-layer snapshot

@@ -1817,6 +1817,134 @@ void plant_snapshot(const std::filesystem::path& dir) {
 
 }  // namespace
 
+PauseDetector::PauseDetector(StreamConfig cfg) : cfg_(cfg) {
+  if (cfg_.sample_rate <= 0) throw std::invalid_argument("sample_rate");
+  if (!std::isfinite(cfg_.silence_threshold) || cfg_.silence_threshold <= 0.f || cfg_.silence_threshold > 1.f) {
+    throw std::invalid_argument("silence_threshold");
+  }
+  if (cfg_.pause_ms <= 0) throw std::invalid_argument("pause_ms");
+  if (cfg_.min_speech_ms <= 0) throw std::invalid_argument("min_speech_ms");
+  if (cfg_.pre_roll_ms < 0) throw std::invalid_argument("pre_roll_ms");
+  if (cfg_.max_utterance_ms < cfg_.min_speech_ms) throw std::invalid_argument("max_utterance_ms");
+  constexpr int kFrameMs = 20;
+  frame_samples_ = std::max(1, cfg_.sample_rate / (1000 / kFrameMs));
+  pause_frames_ = std::max(1, (cfg_.pause_ms + kFrameMs - 1) / kFrameMs);
+  min_speech_frames_ = std::max(1, (cfg_.min_speech_ms + kFrameMs - 1) / kFrameMs);
+  pre_roll_frames_ = cfg_.pre_roll_ms == 0 ? 0 : std::max(1, (cfg_.pre_roll_ms + kFrameMs - 1) / kFrameMs);
+  const double max_samples_d = static_cast<double>(cfg_.sample_rate) * static_cast<double>(cfg_.max_utterance_ms) / 1000.0;
+  max_utterance_samples_ = static_cast<size_t>(std::max(static_cast<double>(frame_samples_), max_samples_d));
+}
+
+void PauseDetector::reset_utterance() {
+  speaking_ = false;
+  voiced_frames_ = 0;
+  silence_frames_ = 0;
+  utterance_.clear();
+  pre_roll_.clear();
+}
+
+void PauseDetector::emit_if_voiced(std::vector<speech::Wave>& out, int trim_silence_frames) {
+  if (voiced_frames_ >= min_speech_frames_ && !utterance_.empty()) {
+    const size_t trim_samples =
+        static_cast<size_t>(std::max(0, trim_silence_frames)) * static_cast<size_t>(frame_samples_);
+    if (trim_samples > 0 && trim_samples < utterance_.size()) {
+      utterance_.resize(utterance_.size() - trim_samples);
+    }
+    speech::Wave wave;
+    wave.sample_rate = cfg_.sample_rate;
+    wave.samples = std::move(utterance_);
+    out.push_back(std::move(wave));
+  }
+  reset_utterance();
+}
+
+void PauseDetector::process_frame(const float* frame, std::vector<speech::Wave>& out) {
+  double sum_sq = 0.0;
+  for (int i = 0; i < frame_samples_; ++i) {
+    const double s = static_cast<double>(frame[i]);
+    sum_sq += s * s;
+  }
+  const float rms = static_cast<float>(std::sqrt(sum_sq / static_cast<double>(frame_samples_)));
+  const bool voiced = rms >= cfg_.silence_threshold;
+
+  if (!speaking_) {
+    if (voiced) {
+      speaking_ = true;
+      for (const std::vector<float>& prev : pre_roll_) {
+        utterance_.insert(utterance_.end(), prev.begin(), prev.end());
+      }
+      pre_roll_.clear();
+      utterance_.insert(utterance_.end(), frame, frame + frame_samples_);
+      voiced_frames_ = 1;
+      silence_frames_ = 0;
+      if (utterance_.size() >= max_utterance_samples_) emit_if_voiced(out, 0);
+    } else if (pre_roll_frames_ > 0) {
+      pre_roll_.emplace_back(frame, frame + frame_samples_);
+      while (static_cast<int>(pre_roll_.size()) > pre_roll_frames_) pre_roll_.pop_front();
+    }
+    return;
+  }
+
+  utterance_.insert(utterance_.end(), frame, frame + frame_samples_);
+  if (voiced) {
+    ++voiced_frames_;
+    silence_frames_ = 0;
+  } else {
+    ++silence_frames_;
+  }
+
+  if (silence_frames_ >= pause_frames_) {
+    // Keep up to pre_roll_frames (max 200 ms) of trailing silence for natural word endings.
+    const int keep_tail = std::min(silence_frames_, std::min(pause_frames_, std::max(1, pre_roll_frames_)));
+    emit_if_voiced(out, silence_frames_ - keep_tail);
+  } else if (utterance_.size() >= max_utterance_samples_) {
+    emit_if_voiced(out, 0);
+  }
+}
+
+std::vector<speech::Wave> PauseDetector::push(const float* samples, size_t count) {
+  std::vector<speech::Wave> out;
+  if (!samples || count == 0) return out;
+  for (size_t i = 0; i < count; ++i) {
+    if (!std::isfinite(samples[i])) throw std::invalid_argument("wave");
+  }
+  size_t offset = 0;
+  if (!pending_.empty()) {
+    const size_t need = static_cast<size_t>(frame_samples_) - pending_.size();
+    const size_t take = std::min(need, count);
+    pending_.insert(pending_.end(), samples, samples + take);
+    offset += take;
+    if (pending_.size() == static_cast<size_t>(frame_samples_)) {
+      process_frame(pending_.data(), out);
+      pending_.clear();
+    }
+  }
+  while (offset + static_cast<size_t>(frame_samples_) <= count) {
+    process_frame(samples + offset, out);
+    offset += static_cast<size_t>(frame_samples_);
+  }
+  if (offset < count) {
+    pending_.insert(pending_.end(), samples + offset, samples + count);
+  }
+  return out;
+}
+
+std::optional<speech::Wave> PauseDetector::flush() {
+  std::vector<speech::Wave> out;
+  if (speaking_ && !pending_.empty()) {
+    utterance_.insert(utterance_.end(), pending_.begin(), pending_.end());
+  }
+  pending_.clear();
+  if (speaking_) {
+    const int keep_tail = std::min(silence_frames_, std::max(1, pre_roll_frames_));
+    emit_if_voiced(out, silence_frames_ > keep_tail ? silence_frames_ - keep_tail : 0);
+  } else {
+    reset_utterance();
+  }
+  if (out.empty()) return std::nullopt;
+  return std::move(out.front());
+}
+
 void self_test(nn::Context& ctx) {
   ctx.set_activation_dtype(nn::DType::Float32);
   const std::filesystem::path dir = std::filesystem::temp_directory_path() / "llm-whisper-self-test";
