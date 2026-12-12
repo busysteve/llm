@@ -163,6 +163,21 @@ Most presets use `max_seq_len` 1024. Every `gpt3-*` preset uses 2048. Every `ber
 | `--chatml` | | wrap each turn as ChatML (`<|im_start|>user` / `assistant`) for models trained with `--chatml` |
 | `--template qwen\|qwen2.5\|qwen3` | | Use basic ChatML or the corresponding Qwen text template |
 | `--thinking on\|off` | on | Qwen3 thinking mode |
+| `--from HOST PORT` | | listen on TCP and read newline-delimited UTF-8 lines from one connection |
+| `--to HOST PORT` | | connect over TCP and write raw UTF-8 reply lines (no `model>` prefix) |
+
+## TCP/IP streaming (`--from` / `--to`)
+
+`--from HOST PORT` listens for one incoming TCP connection and reads newline-delimited UTF-8 prompts (`/reset` clears the transcript, `/quit` closes the session). `--to HOST PORT` connects over TCP and writes raw UTF-8 reply lines without `you>` or `model>` prefixes on the socket. With both flags, `chat` loads its model, listens, connects downstream, then accepts:
+
+```bash
+# Start speech listener first, then chat in the middle, then whisper upstream
+./build/speech --model voice.model --speaker ryan --stream-buffer 200 --from 0.0.0.0 9102 \
+  | aplay -f S16_LE -r 24000 -c 1
+./build/chat --model qwen.model --template qwen3 --thinking off --from 0.0.0.0 9101 --to 127.0.0.1 9102
+arecord -f S16_LE -r 16000 -c 1 -t raw \
+  | ./build/whisper --model whisper.model --stream --to 127.0.0.1 9101
+```
 
 ## When it fails
 

@@ -20,6 +20,8 @@ namespace {
 constexpr uint32_t kCheckpointMagic = 0x314E4E43u;
 constexpr uint32_t kWhisperMagic = 0x31505357u;
 constexpr uint32_t kWhisperVersion = 1u;
+constexpr uint32_t kQwen3TtsMagic = 0x31543351u;  // "Q3T1"
+constexpr uint32_t kQwen3TtsVersion = 1u;
 constexpr uint64_t kMaxHeader = 64ull << 20;
 
 using llm_example::Json;
@@ -222,6 +224,14 @@ class Bundle {
   void finish() const {
     for (const auto& entry : tensors_) {
       if (entry.second.used || ignored_name(entry.first)) continue;
+      throw std::runtime_error("tensor");
+    }
+  }
+
+  void finish_qwen3_tts() const {
+    for (const auto& entry : tensors_) {
+      if (entry.second.used || ignored_name(entry.first)) continue;
+      if (entry.first.compare(0, 16, "speaker_encoder.") == 0) continue;
       throw std::runtime_error("tensor");
     }
   }
@@ -503,6 +513,18 @@ class OutFile {
   void f32s(const std::vector<float>& values) {
     raw(reinterpret_cast<const uint8_t*>(values.data()), values.size() * sizeof(float));
   }
+  void bf16s(const std::vector<float>& values) {
+    std::vector<uint16_t> packed(values.size());
+    for (size_t i = 0; i < values.size(); ++i) {
+      uint32_t bits = 0;
+      std::memcpy(&bits, &values[i], 4);
+      // Round-to-nearest-even to BF16 (exact no-op for values already widened from BF16).
+      const uint32_t lsb = (bits >> 16) & 1u;
+      bits += 0x7fffu + lsb;
+      packed[i] = static_cast<uint16_t>(bits >> 16);
+    }
+    raw(reinterpret_cast<const uint8_t*>(packed.data()), packed.size() * sizeof(uint16_t));
+  }
   void str(const std::string& value) {
     if (value.size() > 256) throw std::runtime_error("tensor");
     u32(static_cast<uint32_t>(value.size()));
@@ -753,6 +775,518 @@ void import_whisper(const std::filesystem::path& model_dir, const std::filesyste
   std::printf("hf: wrote %s (whisper v%u)\n", (out_dir / "model.bin").string().c_str(), kWhisperVersion);
 }
 
+std::string json_escape(const std::string& text) {
+  std::string out;
+  out.reserve(text.size() + 2);
+  out.push_back('"');
+  for (unsigned char c : text) {
+    if (c == '"') out += "\\\"";
+    else if (c == '\\') out += "\\\\";
+    else if (c == '\b') out += "\\b";
+    else if (c == '\f') out += "\\f";
+    else if (c == '\n') out += "\\n";
+    else if (c == '\r') out += "\\r";
+    else if (c == '\t') out += "\\t";
+    else if (c < 0x20) {
+      char buf[8];
+      std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(c));
+      out += buf;
+    } else {
+      out.push_back(static_cast<char>(c));
+    }
+  }
+  out.push_back('"');
+  return out;
+}
+
+void write_qwen2_tokenizer_json(const std::filesystem::path& model_dir, const std::filesystem::path& dest) {
+  const std::string vocab_raw = read_text(model_dir / "vocab.json");
+  // Validate vocab.json parses as a JSON object.
+  if (parse_json(vocab_raw).kind != Json::Kind::Object) throw std::runtime_error("tokenizer");
+  const std::string merges_raw = read_text(model_dir / "merges.txt");
+
+  std::string out;
+  out.reserve(vocab_raw.size() + merges_raw.size() + 4096);
+  out += "{\n  \"version\": \"1.0\",\n";
+  out += "  \"normalizer\": {\"type\": \"NFC\"},\n";
+  out += "  \"pre_tokenizer\": {\"type\": \"Sequence\", \"pretokenizers\": [";
+  out += "{\"type\": \"Split\", \"pattern\": {\"Regex\": \"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\\\r\\\\n\\\\p{L}\\\\p{N}]?\\\\p{L}+|\\\\p{N}| ?[^\\\\s\\\\p{L}\\\\p{N}]+[\\\\r\\\\n]*|\\\\s*[\\\\r\\\\n]+|\\\\s+(?!\\\\S)|\\\\s+\"}, \"behavior\": \"Isolated\", \"invert\": false}, ";
+  out += "{\"type\": \"ByteLevel\", \"add_prefix_space\": false, \"use_regex\": false}]},\n";
+  out += "  \"decoder\": {\"type\": \"ByteLevel\", \"add_prefix_space\": false},\n";
+
+  // Added tokens from tokenizer_config.json if present.
+  out += "  \"added_tokens\": [";
+  bool first_added = true;
+  if (std::filesystem::is_regular_file(model_dir / "tokenizer_config.json")) {
+    const Json tc = parse_json(read_text(model_dir / "tokenizer_config.json"));
+    const Json* dec = tc.find("added_tokens_decoder");
+    if (dec && dec->kind == Json::Kind::Object) {
+      for (const auto& entry : dec->o) {
+        if (entry.second.kind != Json::Kind::Object) continue;
+        const Json* content = entry.second.find("content");
+        if (!content || content->kind != Json::Kind::String || content->s.empty()) continue;
+        int id = 0;
+        try {
+          id = std::stoi(entry.first);
+        } catch (...) {
+          continue;
+        }
+        auto flag = [&](const char* key) {
+          const Json* v = entry.second.find(key);
+          return v && v->kind == Json::Kind::Bool && v->b;
+        };
+        if (!first_added) out += ",";
+        first_added = false;
+        out += "{\"id\":" + std::to_string(id) + ",\"content\":" + json_escape(content->s) +
+               ",\"lstrip\":" + (flag("lstrip") ? "true" : "false") +
+               ",\"rstrip\":" + (flag("rstrip") ? "true" : "false") +
+               ",\"single_word\":" + (flag("single_word") ? "true" : "false") + "}";
+      }
+    }
+  }
+  out += "],\n";
+
+  out += "  \"model\": {\"type\": \"BPE\", \"dropout\": null, \"unk_token\": null, "
+         "\"continuing_subword_prefix\": \"\", \"end_of_word_suffix\": \"\", \"byte_fallback\": false, \"vocab\": ";
+  out += vocab_raw;
+  out += ", \"merges\": [";
+  bool first_merge = true;
+  size_t pos = 0;
+  while (pos < merges_raw.size()) {
+    size_t nl = merges_raw.find('\n', pos);
+    if (nl == std::string::npos) nl = merges_raw.size();
+    std::string line = merges_raw.substr(pos, nl - pos);
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    pos = nl + 1;
+    if (line.empty()) continue;
+    if (first_merge && line.compare(0, 9, "#version:") == 0) continue;
+    if (!first_merge) out += ",";
+    first_merge = false;
+    out += json_escape(line);
+  }
+  out += "]}\n}\n";
+
+  OutFile f(dest);
+  f.raw(reinterpret_cast<const uint8_t*>(out.data()), out.size());
+  f.commit();
+}
+
+void import_qwen3_tts(const std::filesystem::path& model_dir, const std::filesystem::path& out_dir,
+                      const Json& cfg, std::optional<int> context) {
+  if (context) throw std::runtime_error("context");
+  const Json& talker = need_key(cfg, "talker_config");
+  if (talker.kind != Json::Kind::Object) throw std::runtime_error("config");
+  const Json& cp = need_key(talker, "code_predictor_config");
+  if (cp.kind != Json::Kind::Object) throw std::runtime_error("config");
+
+  const auto check_silu = [](const Json& obj) {
+    const Json* act = obj.find("hidden_act");
+    if (act && act->kind != Json::Kind::Null) {
+      if (act->kind != Json::Kind::String || act->s != "silu") throw std::runtime_error("activation");
+    }
+  };
+  check_silu(talker);
+  check_silu(cp);
+  const auto check_no_bias = [](const Json& obj) {
+    const Json* ab = obj.find("attention_bias");
+    if (ab && ab->kind == Json::Kind::Bool && ab->b) throw std::runtime_error("bias");
+  };
+  check_no_bias(talker);
+  check_no_bias(cp);
+
+  const int t_hidden = as_i32(need_key(talker, "hidden_size"), "config", 1);
+  const int t_layers = as_i32(need_key(talker, "num_hidden_layers"), "config", 1);
+  const int t_heads = as_i32(need_key(talker, "num_attention_heads"), "config", 1);
+  const int t_kv = as_i32(need_key(talker, "num_key_value_heads"), "config", 1);
+  const int t_hd = as_i32(need_key(talker, "head_dim"), "config", 2);
+  const int t_ff = as_i32(need_key(talker, "intermediate_size"), "config", 1);
+  const int t_vocab = as_i32(need_key(talker, "vocab_size"), "config", 1);
+  const int text_vocab = as_i32(need_key(talker, "text_vocab_size"), "config", 1);
+  const int text_hidden = as_i32(need_key(talker, "text_hidden_size"), "config", 1);
+  const int num_groups = as_i32(need_key(talker, "num_code_groups"), "config", 2);
+  const float t_eps = as_f32(need_key(talker, "rms_norm_eps"), "config");
+  const float t_theta = as_f32(need_key(talker, "rope_theta"), "rope");
+  if (t_hd % 2 != 0 || t_heads % t_kv != 0) throw std::runtime_error("architecture");
+
+  const int cp_hidden = as_i32(need_key(cp, "hidden_size"), "config", 1);
+  const int cp_layers = as_i32(need_key(cp, "num_hidden_layers"), "config", 1);
+  const int cp_heads = as_i32(need_key(cp, "num_attention_heads"), "config", 1);
+  const int cp_kv = as_i32(need_key(cp, "num_key_value_heads"), "config", 1);
+  const int cp_hd = as_i32(need_key(cp, "head_dim"), "config", 2);
+  const int cp_ff = as_i32(need_key(cp, "intermediate_size"), "config", 1);
+  const int cp_vocab = as_i32(need_key(cp, "vocab_size"), "config", 1);
+  const float cp_eps = as_f32(need_key(cp, "rms_norm_eps"), "config");
+  const float cp_theta = as_f32(need_key(cp, "rope_theta"), "rope");
+  if (cp_hd % 2 != 0 || cp_heads % cp_kv != 0) throw std::runtime_error("architecture");
+
+  const std::filesystem::path st_dir = model_dir / "speech_tokenizer";
+  if (!std::filesystem::is_regular_file(st_dir / "config.json")) throw std::runtime_error("config");
+  const Json st_cfg = parse_json(read_text(st_dir / "config.json"));
+  if (st_cfg.kind != Json::Kind::Object) throw std::runtime_error("json");
+  const Json& st_type = need_key(st_cfg, "model_type");
+  if (st_type.kind != Json::Kind::String || st_type.s != "qwen3_tts_tokenizer_12hz") {
+    throw std::runtime_error("architecture");
+  }
+  const int sample_rate = as_i32(need_key(st_cfg, "output_sample_rate"), "config", 1);
+  const int upsample_rate = as_i32(need_key(st_cfg, "decode_upsample_rate"), "config", 1);
+  const Json& dec = need_key(st_cfg, "decoder_config");
+  if (dec.kind != Json::Kind::Object) throw std::runtime_error("config");
+  const int dec_latent = as_i32(need_key(dec, "latent_dim"), "config", 1);
+  const int dec_cb_dim = as_i32(need_key(dec, "codebook_dim"), "config", 2);
+  const int dec_cb_size = as_i32(need_key(dec, "codebook_size"), "config", 1);
+  const int dec_dim = as_i32(need_key(dec, "decoder_dim"), "config", 1);
+  const int dec_hidden = as_i32(need_key(dec, "hidden_size"), "config", 1);
+  const int dec_ff = as_i32(need_key(dec, "intermediate_size"), "config", 1);
+  const int dec_layers = as_i32(need_key(dec, "num_hidden_layers"), "config", 1);
+  const int dec_heads = as_i32(need_key(dec, "num_attention_heads"), "config", 1);
+  const int dec_kv = as_i32(need_key(dec, "num_key_value_heads"), "config", 1);
+  const int dec_hd = as_i32(need_key(dec, "head_dim"), "config", 2);
+  const int dec_num_q = as_i32(need_key(dec, "num_quantizers"), "config", 2);
+  const int dec_sem_q = as_i32(need_key(dec, "num_semantic_quantizers"), "config", 1);
+  const int dec_window = as_i32(need_key(dec, "sliding_window"), "config", 1);
+  const float dec_eps = as_f32(need_key(dec, "rms_norm_eps"), "config");
+  const float dec_theta = as_f32(need_key(dec, "rope_theta"), "rope");
+  if (dec_num_q != num_groups || dec_sem_q != 1 || dec_cb_dim % 2 != 0) throw std::runtime_error("architecture");
+
+  const Json& up_rates_j = need_key(dec, "upsample_rates");
+  const Json& up_ratios_j = need_key(dec, "upsampling_ratios");
+  if (up_rates_j.kind != Json::Kind::Array || up_rates_j.a.empty() ||
+      up_ratios_j.kind != Json::Kind::Array || up_ratios_j.a.empty()) {
+    throw std::runtime_error("config");
+  }
+  std::vector<int> up_rates;
+  for (const Json& v : up_rates_j.a) up_rates.push_back(as_i32(v, "config", 1));
+  std::vector<int> up_ratios;
+  for (const Json& v : up_ratios_j.a) up_ratios.push_back(as_i32(v, "config", 1));
+
+  const bool has_tok_json = std::filesystem::is_regular_file(model_dir / "tokenizer.json");
+  const bool has_vocab_merges = std::filesystem::is_regular_file(model_dir / "vocab.json") &&
+                                std::filesystem::is_regular_file(model_dir / "merges.txt");
+  if (!has_tok_json && !has_vocab_merges) throw std::runtime_error("tokenizer");
+
+  Bundle main_bundle(model_dir, /*allow_rank3=*/false);
+  Bundle st_bundle(st_dir, /*allow_rank3=*/true);
+
+  const bool has_mtp_proj = cp_hidden != t_hidden;
+  const int t_q_dim = t_heads * t_hd;
+  const int t_kv_dim = t_kv * t_hd;
+  const int cp_q_dim = cp_heads * cp_hd;
+  const int cp_kv_dim = cp_kv * cp_hd;
+  const int dec_q_dim = dec_heads * dec_hd;
+  const int dec_kv_dim = dec_kv * dec_hd;
+  const int rvq_dim = dec_cb_dim / 2;
+
+  // Count exact number of output tensors.
+  uint32_t tensor_count = 0;
+  tensor_count += 8u;  // text_emb, text_proj fc1/fc2 w+b, codec_emb, norm, codec_head
+  tensor_count += static_cast<uint32_t>(t_layers) * 10u;
+  tensor_count += has_mtp_proj ? 2u : 0u;
+  tensor_count += static_cast<uint32_t>(num_groups - 1) * 2u;  // cp codec_emb + lm_head
+  tensor_count += static_cast<uint32_t>(cp_layers) * 10u;
+  tensor_count += 1u;  // cp.norm
+  // SpeechTokenizer decoder tensors:
+  tensor_count += 2u + static_cast<uint32_t>(dec_num_q);  // rvq_first/rest output_proj + 16 embeddings
+  tensor_count += 2u;                                     // pre_conv w+b
+  tensor_count += 5u + static_cast<uint32_t>(dec_layers) * 11u;  // pre_transformer
+  tensor_count += static_cast<uint32_t>(up_ratios.size()) * 11u;  // upsample blocks
+  tensor_count += 2u;                                              // decoder.0 w+b
+  tensor_count += static_cast<uint32_t>(up_rates.size()) * 28u;   // 4 stages * (2 + 2 + 3*8)
+  tensor_count += 4u;                                              // final SnakeBeta + final conv
+
+  std::error_code mkdir_error;
+  std::filesystem::create_directories(out_dir / "speech_tokenizer", mkdir_error);
+  if (mkdir_error) throw std::runtime_error("write");
+
+  OutFile out(out_dir / "model.bin");
+  out.u32(kQwen3TtsMagic);
+  out.u32(kQwen3TtsVersion);
+  out.i32(t_hidden);
+  out.i32(t_layers);
+  out.i32(t_heads);
+  out.i32(t_kv);
+  out.i32(t_hd);
+  out.i32(t_ff);
+  out.i32(t_vocab);
+  out.i32(text_vocab);
+  out.i32(text_hidden);
+  out.i32(num_groups);
+  out.f32(t_eps);
+  out.f32(t_theta);
+  out.i32(cp_hidden);
+  out.i32(cp_layers);
+  out.i32(cp_heads);
+  out.i32(cp_kv);
+  out.i32(cp_hd);
+  out.i32(cp_ff);
+  out.i32(cp_vocab);
+  out.f32(cp_eps);
+  out.f32(cp_theta);
+  out.i32(sample_rate);
+  out.i32(upsample_rate);
+  out.i32(dec_latent);
+  out.i32(dec_cb_dim);
+  out.i32(dec_cb_size);
+  out.i32(dec_dim);
+  out.i32(dec_hidden);
+  out.i32(dec_ff);
+  out.i32(dec_layers);
+  out.i32(dec_heads);
+  out.i32(dec_kv);
+  out.i32(dec_hd);
+  out.i32(dec_num_q);
+  out.i32(dec_sem_q);
+  out.i32(dec_window);
+  out.f32(dec_eps);
+  out.f32(dec_theta);
+  out.u32(has_mtp_proj ? 1u : 0u);
+  out.u32(tensor_count);
+
+  uint32_t written_count = 0;
+  auto emit = [&](const std::string& name, const std::vector<int>& shape, const std::vector<float>& vals,
+                  bool as_bf16) {
+    int64_t expected = 1;
+    for (int d : shape) expected *= d;
+    if (static_cast<int64_t>(vals.size()) != expected) throw std::runtime_error("tensor");
+    for (float v : vals) {
+      if (!std::isfinite(v)) throw std::runtime_error("tensor");
+    }
+    out.u32(static_cast<uint32_t>(name.size()));
+    out.raw(reinterpret_cast<const uint8_t*>(name.data()), name.size());
+    out.u32(static_cast<uint32_t>(shape.size()));
+    for (int d : shape) out.i32(d);
+    if (as_bf16) {
+      out.u32(2u);
+      out.bf16s(vals);
+    } else {
+      out.u32(0u);
+      out.f32s(vals);
+    }
+    ++written_count;
+  };
+
+  // --- Talker ---
+  emit("talker.text_emb.weight", {text_vocab, text_hidden},
+       main_bundle.take("talker.model.text_embedding.weight", {text_vocab, text_hidden}), true);
+  emit("talker.text_proj.fc1.weight", {text_hidden, text_hidden},
+       main_bundle.take("talker.text_projection.linear_fc1.weight", {text_hidden, text_hidden}), true);
+  emit("talker.text_proj.fc1.bias", {text_hidden},
+       main_bundle.take("talker.text_projection.linear_fc1.bias", {text_hidden}), true);
+  emit("talker.text_proj.fc2.weight", {t_hidden, text_hidden},
+       main_bundle.take("talker.text_projection.linear_fc2.weight", {t_hidden, text_hidden}), true);
+  emit("talker.text_proj.fc2.bias", {t_hidden},
+       main_bundle.take("talker.text_projection.linear_fc2.bias", {t_hidden}), true);
+  emit("talker.codec_emb.weight", {t_vocab, t_hidden},
+       main_bundle.take("talker.model.codec_embedding.weight", {t_vocab, t_hidden}), true);
+
+  for (int l = 0; l < t_layers; ++l) {
+    const std::string src = "talker.model.layers." + std::to_string(l) + ".";
+    const std::string dst = "talker.layers." + std::to_string(l) + ".";
+    emit(dst + "ln1.weight", {t_hidden}, main_bundle.take(src + "input_layernorm.weight", {t_hidden}), true);
+    emit(dst + "attn.q.weight", {t_q_dim, t_hidden},
+         interleave_heads(main_bundle.take(src + "self_attn.q_proj.weight", {t_q_dim, t_hidden}), t_heads, t_hd,
+                          t_hidden),
+         true);
+    emit(dst + "attn.k.weight", {t_kv_dim, t_hidden},
+         interleave_heads(main_bundle.take(src + "self_attn.k_proj.weight", {t_kv_dim, t_hidden}), t_kv, t_hd,
+                          t_hidden),
+         true);
+    emit(dst + "attn.v.weight", {t_kv_dim, t_hidden},
+         main_bundle.take(src + "self_attn.v_proj.weight", {t_kv_dim, t_hidden}), true);
+    emit(dst + "attn.out.weight", {t_hidden, t_q_dim},
+         main_bundle.take(src + "self_attn.o_proj.weight", {t_hidden, t_q_dim}), true);
+    emit(dst + "attn.q_norm.weight", {t_hd},
+         interleave_heads(main_bundle.take(src + "self_attn.q_norm.weight", {t_hd}), 1, t_hd, 1), true);
+    emit(dst + "attn.k_norm.weight", {t_hd},
+         interleave_heads(main_bundle.take(src + "self_attn.k_norm.weight", {t_hd}), 1, t_hd, 1), true);
+    emit(dst + "ln2.weight", {t_hidden}, main_bundle.take(src + "post_attention_layernorm.weight", {t_hidden}), true);
+    std::vector<float> fc1 = main_bundle.take(src + "mlp.gate_proj.weight", {t_ff, t_hidden});
+    const std::vector<float> up = main_bundle.take(src + "mlp.up_proj.weight", {t_ff, t_hidden});
+    fc1.insert(fc1.end(), up.begin(), up.end());
+    emit(dst + "fc1.weight", {t_ff * 2, t_hidden}, fc1, true);
+    emit(dst + "fc2.weight", {t_hidden, t_ff}, main_bundle.take(src + "mlp.down_proj.weight", {t_hidden, t_ff}), true);
+  }
+  emit("talker.norm.weight", {t_hidden}, main_bundle.take("talker.model.norm.weight", {t_hidden}), true);
+  emit("talker.codec_head.weight", {t_vocab, t_hidden},
+       main_bundle.take("talker.codec_head.weight", {t_vocab, t_hidden}), true);
+
+  // --- CodePredictor ---
+  if (has_mtp_proj) {
+    emit("cp.mtp_proj.weight", {cp_hidden, t_hidden},
+         main_bundle.take("talker.code_predictor.small_to_mtp_projection.weight", {cp_hidden, t_hidden}), true);
+    emit("cp.mtp_proj.bias", {cp_hidden},
+         main_bundle.take("talker.code_predictor.small_to_mtp_projection.bias", {cp_hidden}), true);
+  }
+  for (int g = 0; g < num_groups - 1; ++g) {
+    const std::string gs = std::to_string(g);
+    emit("cp.codec_emb." + gs + ".weight", {cp_vocab, t_hidden},
+         main_bundle.take("talker.code_predictor.model.codec_embedding." + gs + ".weight", {cp_vocab, t_hidden}),
+         true);
+    emit("cp.lm_head." + gs + ".weight", {cp_vocab, cp_hidden},
+         main_bundle.take("talker.code_predictor.lm_head." + gs + ".weight", {cp_vocab, cp_hidden}), true);
+  }
+  for (int l = 0; l < cp_layers; ++l) {
+    const std::string src = "talker.code_predictor.model.layers." + std::to_string(l) + ".";
+    const std::string dst = "cp.layers." + std::to_string(l) + ".";
+    emit(dst + "ln1.weight", {cp_hidden}, main_bundle.take(src + "input_layernorm.weight", {cp_hidden}), true);
+    emit(dst + "attn.q.weight", {cp_q_dim, cp_hidden},
+         interleave_heads(main_bundle.take(src + "self_attn.q_proj.weight", {cp_q_dim, cp_hidden}), cp_heads, cp_hd,
+                          cp_hidden),
+         true);
+    emit(dst + "attn.k.weight", {cp_kv_dim, cp_hidden},
+         interleave_heads(main_bundle.take(src + "self_attn.k_proj.weight", {cp_kv_dim, cp_hidden}), cp_kv, cp_hd,
+                          cp_hidden),
+         true);
+    emit(dst + "attn.v.weight", {cp_kv_dim, cp_hidden},
+         main_bundle.take(src + "self_attn.v_proj.weight", {cp_kv_dim, cp_hidden}), true);
+    emit(dst + "attn.out.weight", {cp_hidden, cp_q_dim},
+         main_bundle.take(src + "self_attn.o_proj.weight", {cp_hidden, cp_q_dim}), true);
+    emit(dst + "attn.q_norm.weight", {cp_hd},
+         interleave_heads(main_bundle.take(src + "self_attn.q_norm.weight", {cp_hd}), 1, cp_hd, 1), true);
+    emit(dst + "attn.k_norm.weight", {cp_hd},
+         interleave_heads(main_bundle.take(src + "self_attn.k_norm.weight", {cp_hd}), 1, cp_hd, 1), true);
+    emit(dst + "ln2.weight", {cp_hidden}, main_bundle.take(src + "post_attention_layernorm.weight", {cp_hidden}), true);
+    std::vector<float> fc1 = main_bundle.take(src + "mlp.gate_proj.weight", {cp_ff, cp_hidden});
+    const std::vector<float> up = main_bundle.take(src + "mlp.up_proj.weight", {cp_ff, cp_hidden});
+    fc1.insert(fc1.end(), up.begin(), up.end());
+    emit(dst + "fc1.weight", {cp_ff * 2, cp_hidden}, fc1, true);
+    emit(dst + "fc2.weight", {cp_hidden, cp_ff}, main_bundle.take(src + "mlp.down_proj.weight", {cp_hidden, cp_ff}),
+         true);
+  }
+  emit("cp.norm.weight", {cp_hidden}, main_bundle.take("talker.code_predictor.model.norm.weight", {cp_hidden}), true);
+  main_bundle.finish_qwen3_tts();
+
+  // --- SpeechTokenizer 12Hz Decoder (F32) ---
+  auto compute_cb = [&](const std::string& base) {
+    const std::vector<float> usage = st_bundle.take(base + "._codebook.cluster_usage", {dec_cb_size});
+    std::vector<float> emb = st_bundle.take(base + "._codebook.embedding_sum", {dec_cb_size, rvq_dim});
+    for (int i = 0; i < dec_cb_size; ++i) {
+      const float denom = std::max(usage[static_cast<size_t>(i)], 1e-5f);
+      for (int d = 0; d < rvq_dim; ++d) emb[static_cast<size_t>(i) * rvq_dim + d] /= denom;
+    }
+    return emb;
+  };
+  emit("decoder.quantizer.rvq_first.output_proj.weight", {dec_cb_dim, rvq_dim, 1},
+       st_bundle.take("decoder.quantizer.rvq_first.output_proj.weight", {dec_cb_dim, rvq_dim, 1}), false);
+  emit("decoder.quantizer.rvq_first.vq.layers.0.embedding", {dec_cb_size, rvq_dim},
+       compute_cb("decoder.quantizer.rvq_first.vq.layers.0"), false);
+  emit("decoder.quantizer.rvq_rest.output_proj.weight", {dec_cb_dim, rvq_dim, 1},
+       st_bundle.take("decoder.quantizer.rvq_rest.output_proj.weight", {dec_cb_dim, rvq_dim, 1}), false);
+  for (int q = 0; q < dec_num_q - dec_sem_q; ++q) {
+    const std::string qs = std::to_string(q);
+    emit("decoder.quantizer.rvq_rest.vq.layers." + qs + ".embedding", {dec_cb_size, rvq_dim},
+         compute_cb("decoder.quantizer.rvq_rest.vq.layers." + qs), false);
+  }
+
+  emit("decoder.pre_conv.conv.weight", {dec_latent, dec_cb_dim, 3},
+       st_bundle.take("decoder.pre_conv.conv.weight", {dec_latent, dec_cb_dim, 3}), false);
+  emit("decoder.pre_conv.conv.bias", {dec_latent},
+       st_bundle.take("decoder.pre_conv.conv.bias", {dec_latent}), false);
+
+  emit("decoder.pre_transformer.input_proj.weight", {dec_hidden, dec_latent},
+       st_bundle.take("decoder.pre_transformer.input_proj.weight", {dec_hidden, dec_latent}), false);
+  emit("decoder.pre_transformer.input_proj.bias", {dec_hidden},
+       st_bundle.take("decoder.pre_transformer.input_proj.bias", {dec_hidden}), false);
+  for (int l = 0; l < dec_layers; ++l) {
+    const std::string p = "decoder.pre_transformer.layers." + std::to_string(l) + ".";
+    emit(p + "input_layernorm.weight", {dec_hidden}, st_bundle.take(p + "input_layernorm.weight", {dec_hidden}), false);
+    emit(p + "self_attn.q_proj.weight", {dec_q_dim, dec_hidden},
+         st_bundle.take(p + "self_attn.q_proj.weight", {dec_q_dim, dec_hidden}), false);
+    emit(p + "self_attn.k_proj.weight", {dec_kv_dim, dec_hidden},
+         st_bundle.take(p + "self_attn.k_proj.weight", {dec_kv_dim, dec_hidden}), false);
+    emit(p + "self_attn.v_proj.weight", {dec_kv_dim, dec_hidden},
+         st_bundle.take(p + "self_attn.v_proj.weight", {dec_kv_dim, dec_hidden}), false);
+    emit(p + "self_attn.o_proj.weight", {dec_hidden, dec_q_dim},
+         st_bundle.take(p + "self_attn.o_proj.weight", {dec_hidden, dec_q_dim}), false);
+    emit(p + "self_attn_layer_scale.scale", {dec_hidden},
+         st_bundle.take(p + "self_attn_layer_scale.scale", {dec_hidden}), false);
+    emit(p + "post_attention_layernorm.weight", {dec_hidden},
+         st_bundle.take(p + "post_attention_layernorm.weight", {dec_hidden}), false);
+    emit(p + "mlp.gate_proj.weight", {dec_ff, dec_hidden},
+         st_bundle.take(p + "mlp.gate_proj.weight", {dec_ff, dec_hidden}), false);
+    emit(p + "mlp.up_proj.weight", {dec_ff, dec_hidden},
+         st_bundle.take(p + "mlp.up_proj.weight", {dec_ff, dec_hidden}), false);
+    emit(p + "mlp.down_proj.weight", {dec_hidden, dec_ff},
+         st_bundle.take(p + "mlp.down_proj.weight", {dec_hidden, dec_ff}), false);
+    emit(p + "mlp_layer_scale.scale", {dec_hidden}, st_bundle.take(p + "mlp_layer_scale.scale", {dec_hidden}), false);
+  }
+  emit("decoder.pre_transformer.norm.weight", {dec_hidden},
+       st_bundle.take("decoder.pre_transformer.norm.weight", {dec_hidden}), false);
+  emit("decoder.pre_transformer.output_proj.weight", {dec_latent, dec_hidden},
+       st_bundle.take("decoder.pre_transformer.output_proj.weight", {dec_latent, dec_hidden}), false);
+  emit("decoder.pre_transformer.output_proj.bias", {dec_latent},
+       st_bundle.take("decoder.pre_transformer.output_proj.bias", {dec_latent}), false);
+
+  for (size_t u = 0; u < up_ratios.size(); ++u) {
+    const int k = up_ratios[u];
+    const std::string p = "decoder.upsample." + std::to_string(u) + ".";
+    emit(p + "0.conv.weight", {dec_latent, dec_latent, k},
+         st_bundle.take(p + "0.conv.weight", {dec_latent, dec_latent, k}), false);
+    emit(p + "0.conv.bias", {dec_latent}, st_bundle.take(p + "0.conv.bias", {dec_latent}), false);
+    emit(p + "1.dwconv.conv.weight", {dec_latent, 1, 7},
+         st_bundle.take(p + "1.dwconv.conv.weight", {dec_latent, 1, 7}), false);
+    emit(p + "1.dwconv.conv.bias", {dec_latent}, st_bundle.take(p + "1.dwconv.conv.bias", {dec_latent}), false);
+    emit(p + "1.norm.weight", {dec_latent}, st_bundle.take(p + "1.norm.weight", {dec_latent}), false);
+    emit(p + "1.norm.bias", {dec_latent}, st_bundle.take(p + "1.norm.bias", {dec_latent}), false);
+    emit(p + "1.pwconv1.weight", {4 * dec_latent, dec_latent},
+         st_bundle.take(p + "1.pwconv1.weight", {4 * dec_latent, dec_latent}), false);
+    emit(p + "1.pwconv1.bias", {4 * dec_latent}, st_bundle.take(p + "1.pwconv1.bias", {4 * dec_latent}), false);
+    emit(p + "1.pwconv2.weight", {dec_latent, 4 * dec_latent},
+         st_bundle.take(p + "1.pwconv2.weight", {dec_latent, 4 * dec_latent}), false);
+    emit(p + "1.pwconv2.bias", {dec_latent}, st_bundle.take(p + "1.pwconv2.bias", {dec_latent}), false);
+    emit(p + "1.gamma", {dec_latent}, st_bundle.take(p + "1.gamma", {dec_latent}), false);
+  }
+
+  emit("decoder.decoder.0.conv.weight", {dec_dim, dec_latent, 7},
+       st_bundle.take("decoder.decoder.0.conv.weight", {dec_dim, dec_latent, 7}), false);
+  emit("decoder.decoder.0.conv.bias", {dec_dim}, st_bundle.take("decoder.decoder.0.conv.bias", {dec_dim}), false);
+  int cur_dim = dec_dim;
+  for (size_t b = 0; b < up_rates.size(); ++b) {
+    const int in_d = cur_dim;
+    const int out_d = cur_dim / 2;
+    const int k = 2 * up_rates[b];
+    const std::string p = "decoder.decoder." + std::to_string(b + 1) + ".block.";
+    emit(p + "0.alpha", {in_d}, st_bundle.take(p + "0.alpha", {in_d}), false);
+    emit(p + "0.beta", {in_d}, st_bundle.take(p + "0.beta", {in_d}), false);
+    emit(p + "1.conv.weight", {in_d, out_d, k}, st_bundle.take(p + "1.conv.weight", {in_d, out_d, k}), false);
+    emit(p + "1.conv.bias", {out_d}, st_bundle.take(p + "1.conv.bias", {out_d}), false);
+    for (int r = 2; r <= 4; ++r) {
+      const std::string rp = p + std::to_string(r) + ".";
+      emit(rp + "act1.alpha", {out_d}, st_bundle.take(rp + "act1.alpha", {out_d}), false);
+      emit(rp + "act1.beta", {out_d}, st_bundle.take(rp + "act1.beta", {out_d}), false);
+      emit(rp + "conv1.conv.weight", {out_d, out_d, 7}, st_bundle.take(rp + "conv1.conv.weight", {out_d, out_d, 7}),
+           false);
+      emit(rp + "conv1.conv.bias", {out_d}, st_bundle.take(rp + "conv1.conv.bias", {out_d}), false);
+      emit(rp + "act2.alpha", {out_d}, st_bundle.take(rp + "act2.alpha", {out_d}), false);
+      emit(rp + "act2.beta", {out_d}, st_bundle.take(rp + "act2.beta", {out_d}), false);
+      emit(rp + "conv2.conv.weight", {out_d, out_d, 1}, st_bundle.take(rp + "conv2.conv.weight", {out_d, out_d, 1}),
+           false);
+      emit(rp + "conv2.conv.bias", {out_d}, st_bundle.take(rp + "conv2.conv.bias", {out_d}), false);
+    }
+    cur_dim = out_d;
+  }
+  const std::string last_act = "decoder.decoder." + std::to_string(up_rates.size() + 1) + ".";
+  const std::string last_conv = "decoder.decoder." + std::to_string(up_rates.size() + 2) + ".";
+  emit(last_act + "alpha", {cur_dim}, st_bundle.take(last_act + "alpha", {cur_dim}), false);
+  emit(last_act + "beta", {cur_dim}, st_bundle.take(last_act + "beta", {cur_dim}), false);
+  emit(last_conv + "conv.weight", {1, cur_dim, 7}, st_bundle.take(last_conv + "conv.weight", {1, cur_dim, 7}), false);
+  emit(last_conv + "conv.bias", {1}, st_bundle.take(last_conv + "conv.bias", {1}), false);
+
+  if (written_count != tensor_count) throw std::runtime_error("tensor");
+  out.commit();
+
+  if (has_tok_json) {
+    copy_beside(model_dir / "tokenizer.json", out_dir / "tokenizer.json");
+  } else {
+    write_qwen2_tokenizer_json(model_dir, out_dir / "tokenizer.json");
+  }
+  for (const char* name : {"config.json", "generation_config.json", "tokenizer_config.json", "preprocessor_config.json",
+                           "vocab.json", "merges.txt"}) {
+    copy_beside(model_dir / name, out_dir / name);
+  }
+  copy_beside(st_dir / "config.json", out_dir / "speech_tokenizer" / "config.json");
+  std::printf("hf: wrote %s (qwen3_tts v%u)\n", (out_dir / "model.bin").string().c_str(), kQwen3TtsVersion);
+}
+
 void import_snapshot(const std::filesystem::path& model_dir, const std::filesystem::path& out_dir,
                      std::optional<int> context) {
   const Json cfg = parse_json(read_text(model_dir / "config.json"));
@@ -760,6 +1294,10 @@ void import_snapshot(const std::filesystem::path& model_dir, const std::filesyst
   const Json& model_type = need_key(cfg, "model_type");
   if (model_type.kind == Json::Kind::String && model_type.s == "whisper") {
     import_whisper(model_dir, out_dir, cfg, context);
+    return;
+  }
+  if (model_type.kind == Json::Kind::String && model_type.s == "qwen3_tts") {
+    import_qwen3_tts(model_dir, out_dir, cfg, context);
     return;
   }
   ModelConfig config = read_config(cfg, context);
@@ -1574,15 +2112,17 @@ void usage() {
       "\n"
       "import reads config.json and model.safetensors (or a sharded index)\n"
       "and writes model.bin. model_type qwen3, qwen2, llama (with no\n"
-      "rope_scaling and no sliding window), and whisper are accepted. qwen3\n"
-      "and llama reject attention bias. qwen2 with QKV bias writes version 7\n"
+      "rope_scaling and no sliding window), whisper, and qwen3_tts are accepted.\n"
+      "qwen3 and llama reject attention bias. qwen2 with QKV bias writes version 7\n"
       "and the three Q, K, and V biases. Q and K, weights and biases, are\n"
       "interleaved per head so adjacent-pair RoPE matches rotate-half weights.\n"
       "V bias is copied straight. SwiGLU gate and up are packed into fc1.\n"
       "F16 and BF16 widen to float32. A tied token table is copied onto\n"
       "lm_head. The checkpoint records tie_embeddings as false. whisper writes\n"
       "a WSP1 float32 model.bin and copies config, preprocessor, generation,\n"
-      "and tokenizer files for whisper and pipe stt.\n"
+      "and tokenizer files for whisper and pipe stt. qwen3_tts writes a Q3T1\n"
+      "model.bin (talker, code predictor, and 12 Hz decoder) and tokenizer.json\n"
+      "for speech and pipe tts.\n"
       "\n"
       "qwen3, qwen2, and whisper require tokenizer.json. llama requires\n"
       "tokenizer.json or tokenizer.model. Those files are copied. chat loads\n"

@@ -68,7 +68,7 @@ set(THREADS_PREFER_PTHREAD_FLAG ON)
 find_package(Threads REQUIRED)
 find_package(ICU REQUIRED COMPONENTS uc)
 
-add_library(llm STATIC src/tokenizer.cpp src/bpe.cpp src/hf_tokenizer.cpp src/data.cpp src/presets.cpp src/train.cpp src/generate.cpp src/rl.cpp src/chatml.cpp src/speech.cpp src/whisper.cpp)
+add_library(llm STATIC src/tokenizer.cpp src/bpe.cpp src/hf_tokenizer.cpp src/data.cpp src/presets.cpp src/train.cpp src/generate.cpp src/rl.cpp src/chatml.cpp src/speech.cpp src/whisper.cpp src/qwen3_tts.cpp)
 target_link_libraries(llm PUBLIC nn Threads::Threads PRIVATE ICU::uc)
 target_include_directories(llm PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 

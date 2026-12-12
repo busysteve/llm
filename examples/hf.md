@@ -12,7 +12,7 @@ cmake --build build -j --target hf
 
 `import` reads `config.json` and either `model.safetensors` or `model.safetensors.index.json`. F32, F16, and BF16 tensors widen to float32. The written checkpoint has no optimizer. `LoadMode::Inference` can load it.
 
-This step accepts four families:
+This step accepts five families:
 
 | `model_type` | Checkpoint | What is kept |
 |---|---|---|
@@ -20,6 +20,7 @@ This step accepts four families:
 | `qwen2` | version 7 when QKV bias is present, otherwise version 1 or 3 | the three Q, K, and V biases, and no other linear bias |
 | `llama` with no `rope_scaling`, no attention bias, and no sliding window | version 1 when the heads are square and the RoPE base is 10000 | separate Q, K, and V, RMSNorm, SwiGLU |
 | `whisper` | `WSP1` v1 | encoder and decoder float32 weights (optional `k_proj.bias` and tied `proj_out.weight`), plus `config.json`, `preprocessor_config.json`, `generation_config.json`, and `tokenizer.json` for `whisper` and `pipe stt` |
+| `qwen3_tts` | `Q3T1` v1 | interleaved Qwen3 talker and code predictor weights (BF16), folded 12 Hz RVQ codebooks and vocoder decoder weights (F32), plus `tokenizer.json` (synthesized from `vocab.json` + `merges.txt` when absent) and configs for `speech` and `pipe tts` |
 
 Q and K weights are interleaved per head. Hugging Face stores them for rotate-half RoPE. This runtime rotates adjacent pairs, so the weights are rearranged before they are written. Qwen3 Q/K normalization scales and Qwen2 Q/K biases are interleaved the same way. The V bias is copied as stored. `gate_proj` and `up_proj` are packed into `fc1`, gate in the first `d_ff` rows. A tied token table is copied onto `lm_head`. The file still records `tie_embeddings` as false, because this runtime rejects a tied embedding. A later finetune updates those two matrices separately.
 
@@ -62,7 +63,7 @@ Errors print `hf: <reason>` on stderr and the process exits 1.
 
 | Reason | Meaning |
 |---|---|
-| `architecture` | `model_type` is not `qwen3`, `qwen2`, `llama`, or `whisper` |
+| `architecture` | `model_type` is not `qwen3`, `qwen2`, `llama`, `whisper`, or `qwen3_tts` |
 | `activation` | `hidden_act` is not `silu` |
 | `rope` | `rope_scaling` is set, `partial_rotary_factor` is not 1, or the head dim is odd |
 | `bias` | `qwen3` or `llama` has `attention_bias` or any linear bias; `qwen2` has a linear bias other than `q_proj`, `k_proj`, and `v_proj`, or those tensors are present while `attention_bias` is false |

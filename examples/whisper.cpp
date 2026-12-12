@@ -1,8 +1,10 @@
 #include "llm/speech.hpp"
 #include "llm/whisper.hpp"
+#include "tcp_stream.hpp"
 
 #include "nn/context.hpp"
 
+#include <atomic>
 #include <cerrno>
 #include <cmath>
 #include <condition_variable>
@@ -15,6 +17,7 @@
 #include <fstream>
 #include <limits>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -49,7 +52,9 @@ void usage() {
       "  --raw                     treat FILE as raw s16le instead of WAV\n"
       "  --language CODE           default en, or auto\n"
       "  --task transcribe|translate\n"
-      "  --max-new-tokens N        0 uses the remaining decoder positions\n",
+      "  --max-new-tokens N        0 uses the remaining decoder positions\n"
+      "  --from HOST PORT          listen on TCP and read audio from one connection\n"
+      "  --to HOST PORT            connect over TCP and write transcript lines\n",
       stderr);
 }
 
@@ -80,21 +85,6 @@ float parse_float(const std::string& text, const char* reason) {
     throw std::runtime_error(reason);
   }
   return value;
-}
-
-std::vector<unsigned char> read_stdin() {
-  std::vector<unsigned char> out;
-  unsigned char buf[16384];
-  for (;;) {
-    ssize_t n;
-    do {
-      n = ::read(STDIN_FILENO, buf, sizeof(buf));
-    } while (n < 0 && errno == EINTR);
-    if (n < 0) throw std::runtime_error("io");
-    if (n == 0) break;
-    out.insert(out.end(), buf, buf + n);
-  }
-  return out;
 }
 
 std::vector<unsigned char> read_file_bytes(const std::string& path) {
@@ -162,12 +152,13 @@ void validate_whisper_cfg(const llm::whisper::Config& cfg) {
 }
 
 void run_stream(llm::whisper::Model& model, const llm::whisper::Config& cfg,
-                const llm::whisper::StreamConfig& stream_cfg, int fd, int channels) {
+                const llm::whisper::StreamConfig& stream_cfg, int in_fd, int out_fd, int channels) {
   llm::whisper::PauseDetector detector(stream_cfg);
   std::mutex mu;
   std::condition_variable cv;
   std::deque<llm::speech::Wave> queue;
   bool done = false;
+  std::atomic<bool> stop_reader{false};
   std::exception_ptr reader_error;
 
   std::thread reader([&] {
@@ -177,11 +168,12 @@ void run_stream(llm::whisper::Model& model, const llm::whisper::Config& cfg,
       std::vector<unsigned char> chunk;
       std::vector<float> samples;
       unsigned char buf[4096];
-      for (;;) {
+      while (!stop_reader.load()) {
         ssize_t n;
         do {
-          n = ::read(fd, buf, sizeof(buf));
+          n = ::read(in_fd, buf, sizeof(buf));
         } while (n < 0 && errno == EINTR);
+        if (stop_reader.load()) break;
         if (n < 0) throw std::runtime_error("io");
         if (n == 0) break;
         chunk.clear();
@@ -204,13 +196,17 @@ void run_stream(llm::whisper::Model& model, const llm::whisper::Config& cfg,
           cv.notify_one();
         }
       }
-      if (std::optional<llm::speech::Wave> last = detector.flush()) {
-        std::lock_guard<std::mutex> lock(mu);
-        queue.push_back(std::move(*last));
+      if (!stop_reader.load()) {
+        if (std::optional<llm::speech::Wave> last = detector.flush()) {
+          std::lock_guard<std::mutex> lock(mu);
+          queue.push_back(std::move(*last));
+        }
       }
     } catch (...) {
-      std::lock_guard<std::mutex> lock(mu);
-      reader_error = std::current_exception();
+      if (!stop_reader.load()) {
+        std::lock_guard<std::mutex> lock(mu);
+        reader_error = std::current_exception();
+      }
     }
     {
       std::lock_guard<std::mutex> lock(mu);
@@ -235,12 +231,13 @@ void run_stream(llm::whisper::Model& model, const llm::whisper::Config& cfg,
       }
       const std::string text = trim_ascii(model.transcribe(wave, cfg));
       if (!text.empty()) {
-        std::puts(text.c_str());
-        std::fflush(stdout);
+        tcp_stream::write_line(out_fd, text);
       }
     }
   } catch (...) {
     main_error = std::current_exception();
+    stop_reader.store(true);
+    ::shutdown(in_fd, SHUT_RD);
   }
   reader.join();
   if (main_error) std::rethrow_exception(main_error);
@@ -249,6 +246,7 @@ void run_stream(llm::whisper::Model& model, const llm::whisper::Config& cfg,
 }  // namespace
 
 int main(int argc, char** argv) {
+  tcp_stream::ignore_sigpipe();
   try {
     if (argc < 2) {
       usage();
@@ -266,12 +264,15 @@ int main(int argc, char** argv) {
       }
       nn::Context ctx;
       llm::whisper::self_test(ctx);
+      tcp_stream::self_test_loopback();
       std::puts("ok");
       return 0;
     }
 
     std::string model;
     std::string input;
+    std::optional<tcp_stream::Endpoint> from;
+    std::optional<tcp_stream::Endpoint> to;
     llm::whisper::Config cfg;
     llm::whisper::StreamConfig stream_cfg;
     bool saw_model = false;
@@ -314,6 +315,14 @@ int main(int argc, char** argv) {
         cfg.task = need(i, argc, argv);
       } else if (flag == "--max-new-tokens") {
         cfg.max_new_tokens = parse_int(need(i, argc, argv), 0, 1000000, "max_new_tokens");
+      } else if (flag == "--from") {
+        const std::string host = need(i, argc, argv);
+        const std::string port = need(i, argc, argv);
+        from = tcp_stream::make_endpoint(host, port, "listen");
+      } else if (flag == "--to") {
+        const std::string host = need(i, argc, argv);
+        const std::string port = need(i, argc, argv);
+        to = tcp_stream::make_endpoint(host, port, "connect");
       } else if (flag == "-") {
         if (!input.empty()) throw std::runtime_error(flag);
         input = flag;
@@ -330,38 +339,38 @@ int main(int argc, char** argv) {
       return 2;
     }
     validate_whisper_cfg(cfg);
-    const bool from_stdin = input.empty() || input == "-";
+    if (from && !input.empty() && input != "-") {
+      throw std::runtime_error("--from");
+    }
+    const bool from_stream = from.has_value() || input.empty() || input == "-";
     if (stream_mode) {
-      if (!from_stdin && !force_raw) throw std::runtime_error("--stream");
+      if (!from_stream && !force_raw) throw std::runtime_error("--stream");
       stream_cfg.sample_rate = rate;
       // Validate stream_cfg before loading weights.
       static_cast<void>(llm::whisper::PauseDetector(stream_cfg));
-      int fd = STDIN_FILENO;
-      struct FdCloser {
-        int fd = -1;
-        ~FdCloser() {
-          if (fd >= 0) ::close(fd);
-        }
-      } owned;
-      if (!from_stdin) {
-        fd = ::open(input.c_str(), O_RDONLY);
-        if (fd < 0) throw std::runtime_error("wav");
-        owned.fd = fd;
+      tcp_stream::OwnedFd file_owned;
+      if (!from_stream) {
+        const int raw_fd = ::open(input.c_str(), O_RDONLY);
+        if (raw_fd < 0) throw std::runtime_error("wav");
+        file_owned = tcp_stream::OwnedFd(raw_fd);
       }
       nn::Context ctx;
       const std::unique_ptr<llm::whisper::Model> loaded = llm::whisper::Model::load(ctx, model);
-      run_stream(*loaded, cfg, stream_cfg, fd, channels);
+      tcp_stream::StreamEnds ends = tcp_stream::open_ends(from, to);
+      const int in_fd = from_stream ? ends.in_fd : file_owned.get();
+      run_stream(*loaded, cfg, stream_cfg, in_fd, ends.out_fd, channels);
       return 0;
     }
-    if (!from_stdin && !force_raw && (saw_rate || saw_channels)) {
+    if (!from_stream && !force_raw && (saw_rate || saw_channels)) {
       throw std::runtime_error(saw_rate ? "rate" : "channels");
     }
 
     nn::Context ctx;
     const std::unique_ptr<llm::whisper::Model> loaded = llm::whisper::Model::load(ctx, model);
+    tcp_stream::StreamEnds ends = tcp_stream::open_ends(from, to);
     llm::speech::Wave wave;
-    if (from_stdin) {
-      const std::vector<unsigned char> bytes = read_stdin();
+    if (from_stream) {
+      const std::vector<unsigned char> bytes = tcp_stream::read_all(ends.in_fd);
       if (!force_raw && !saw_rate && !saw_channels && looks_like_wav(bytes)) {
         wave = llm::speech::read_wav(bytes);
       } else {
@@ -373,7 +382,7 @@ int main(int argc, char** argv) {
       wave = llm::speech::read_wav(input);
     }
     const std::string text = loaded->transcribe(wave, cfg);
-    std::puts(text.c_str());
+    tcp_stream::write_line(ends.out_fd, text);
     return 0;
   } catch (const std::exception& error) {
     std::fprintf(stderr, "whisper: %s\n", error.what());

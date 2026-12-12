@@ -51,6 +51,19 @@ arecord -f S16_LE -r 16000 -c 1 -t raw | ./build/whisper --model whisper.model -
 
 `--pause-ms` defaults to `800`, `--silence-threshold` defaults to `0.015`, `--min-speech-ms` defaults to `250`, and `--max-utterance-ms` defaults to `30000`. Passing `--raw FILE --stream` runs the same pause detector over a raw `s16le` file.
 
+## TCP/IP streaming (`--from` / `--to`)
+
+Pass `--from HOST PORT` to listen on TCP and read raw `s16le` audio (or WAV when not streaming) from one incoming connection instead of stdin, and `--to HOST PORT` to connect over TCP and write newline-delimited UTF-8 transcripts instead of stdout. When both are set, `whisper` loads its model, listens, connects downstream, then accepts. Start downstream listeners first:
+
+```bash
+# Stream microphone audio into whisper and forward utterances over TCP to chat
+arecord -f S16_LE -r 16000 -c 1 -t raw \
+  | ./build/whisper --model whisper.model --stream --to 127.0.0.1 9101
+
+# Receive raw s16le over TCP on port 9100 and forward transcripts to port 9101
+./build/whisper --model whisper.model --stream --from 0.0.0.0 9100 --to 127.0.0.1 9101
+```
+
 When a file path is given without `--raw`, the file is PCM16 mono or stereo WAV, read by `speech::read_wav`. Samples are resampled to 16 kHz. Each window holds `160 * 2 * max_source_positions` samples (480000 for the official 1500-frame encoder) and is zero-padded before a 400-point FFT with hop 160. Decoding is greedy. The window transcripts are joined, and one leading space is removed. Encoder self-attention and decoder self-attention run on the device. Cross-attention scores for each new token run on the host, so a large snapshot spends most of a 30 second window there.
 
 `self-test` sets the context activation dtype to float32, then checks that 640 samples of silence transcribe as `hi`.

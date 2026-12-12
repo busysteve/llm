@@ -77,6 +77,7 @@ include/llm/rl.hpp          policy gradient and RlTrainer
 include/llm/generate.hpp    Generator and sample_token
 include/llm/chatml.hpp      ChatML documents and the user prompt
 include/llm/speech.hpp      voice codec, prompts, transcribe, and synthesize
+include/llm/qwen3_tts.hpp   Qwen3-TTS talker, code predictor, and 12 Hz decoder
 include/llm/whisper.hpp     Whisper log-mel, loader, and greedy transcription
 src/bpe.cpp                 byte-level BPE, train, and the LPB1 file
 src/hf_tokenizer.cpp        Hugging Face tokenizer.json byte-level BPE
@@ -87,6 +88,7 @@ src/rl.cpp                  host policy gradient and the reinforcement-learning 
 src/generate.cpp            prefill, sample, decode_step, and a masked forward for an encoder
 src/chatml.cpp              ChatML documents, the user prompt, and the reply cut
 src/speech.cpp              WAV, frame codes, and the speech sampler
+src/qwen3_tts.cpp           Qwen3-TTS talker, code predictor, and 12 Hz vocoder
 src/whisper.cpp             Hugging Face Whisper snapshot, encoder, and decoder
 examples/train_tiny.cpp     acceptance train and generate
 examples/train_tiny.md      how to run train_tiny

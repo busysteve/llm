@@ -1,5 +1,6 @@
 #include "llm/chat_template.hpp"
 #include "llm/generate.hpp"
+#include "llm/qwen3_tts.hpp"
 #include "llm/speech.hpp"
 #include "llm/tokenizer.hpp"
 #include "llm/whisper.hpp"
@@ -489,8 +490,15 @@ struct ModelOpt {
   std::optional<Endpoint> to;
   std::string language = "en";
   std::string task = "transcribe";
+  std::string speaker;
   bool saw_language = false;
   bool saw_task = false;
+  bool saw_speaker = false;
+  bool saw_max_tokens = false;
+  bool saw_temperature = false;
+  bool saw_top_k = false;
+  bool saw_top_p = false;
+  bool saw_repeat_penalty = false;
 };
 
 void check_sample(const ModelOpt& opt) {
@@ -530,13 +538,26 @@ ModelOpt parse_model(int argc, char** argv, bool speech, int default_tokens) {
     if (flag == "--model") {
       opt.model = need(i, argc, argv);
       saw_model = true;
-    } else if (flag == "--max-new-tokens") opt.max_new_tokens = need_int(i, argc, argv);
-    else if (flag == "--temperature") opt.temperature = need_float(i, argc, argv);
-    else if (flag == "--top-k") opt.top_k = need_int(i, argc, argv);
-    else if (flag == "--top-p") opt.top_p = need_float(i, argc, argv);
-    else if (flag == "--repeat-penalty") opt.repetition_penalty = need_float(i, argc, argv);
-    else if (flag == "--seed") opt.seed = need_int(i, argc, argv);
-    else if (speech && flag == "--language") {
+    } else if (flag == "--max-new-tokens") {
+      opt.max_new_tokens = need_int(i, argc, argv);
+      opt.saw_max_tokens = true;
+    } else if (flag == "--temperature") {
+      opt.temperature = need_float(i, argc, argv);
+      opt.saw_temperature = true;
+    } else if (flag == "--top-k") {
+      opt.top_k = need_int(i, argc, argv);
+      opt.saw_top_k = true;
+    } else if (flag == "--top-p") {
+      opt.top_p = need_float(i, argc, argv);
+      opt.saw_top_p = true;
+    } else if (flag == "--repeat-penalty") {
+      opt.repetition_penalty = need_float(i, argc, argv);
+      opt.saw_repeat_penalty = true;
+    } else if (flag == "--seed") opt.seed = need_int(i, argc, argv);
+    else if (speech && flag == "--speaker") {
+      opt.speaker = need(i, argc, argv);
+      opt.saw_speaker = true;
+    } else if (speech && flag == "--language") {
       opt.language = need(i, argc, argv);
       opt.saw_language = true;
     } else if (speech && flag == "--task") {
@@ -613,6 +634,7 @@ void report_frame(const std::exception& error) {
 
 int run_stt(int argc, char** argv) {
   const ModelOpt opt = parse_model(argc, argv, true, 128);
+  if (opt.saw_speaker) throw std::runtime_error("speaker");
   nn::Context ctx;
   std::unique_ptr<llm::whisper::Model> whisper;
   std::unique_ptr<nn::Transformer::Loaded> loaded;
@@ -777,15 +799,40 @@ int run_text(int argc, char** argv) {
 
 int run_tts(int argc, char** argv) {
   const ModelOpt opt = parse_model(argc, argv, true, 256);
-  if (opt.saw_language) throw std::runtime_error("language");
   if (opt.saw_task) throw std::runtime_error("task");
-  const std::filesystem::path path = model_file(opt.model);
   nn::Context ctx;
-  nn::Transformer::Loaded loaded = nn::Transformer::load(ctx, path, nn::LoadMode::Inference);
-  const nn::TransformerConfig& config = std::get<nn::TransformerConfig>(loaded.model.network().config());
-  if (!config.causal) throw std::runtime_error("causal");
-  if (config.vocab_size < llm::speech::kVocab) throw std::runtime_error("vocab");
-  const llm::speech::SpeechConfig cfg = speech_config(opt);
+  std::unique_ptr<llm::qwen3_tts::Model> qwen_tts;
+  std::unique_ptr<nn::Transformer::Loaded> loaded;
+  llm::qwen3_tts::Config qwen_cfg;
+  llm::speech::SpeechConfig cfg;
+  if (llm::qwen3_tts::is_qwen3_tts_directory(opt.model)) {
+    qwen_cfg.speaker = opt.speaker;
+    qwen_cfg.language = opt.saw_language ? opt.language : "english";
+    if (opt.saw_max_tokens) qwen_cfg.max_new_tokens = opt.max_new_tokens;
+    if (opt.saw_temperature) {
+      qwen_cfg.temperature = opt.temperature;
+      qwen_cfg.subtalker_temperature = opt.temperature;
+    }
+    if (opt.saw_top_k) {
+      qwen_cfg.top_k = opt.top_k;
+      qwen_cfg.subtalker_top_k = opt.top_k;
+    }
+    if (opt.saw_top_p) {
+      qwen_cfg.top_p = opt.top_p;
+      qwen_cfg.subtalker_top_p = opt.top_p;
+    }
+    if (opt.saw_repeat_penalty) qwen_cfg.repetition_penalty = opt.repetition_penalty;
+    qwen_tts = llm::qwen3_tts::Model::load(ctx, opt.model);
+  } else {
+    if (opt.saw_language) throw std::runtime_error("language");
+    if (opt.saw_speaker) throw std::runtime_error("speaker");
+    const std::filesystem::path path = model_file(opt.model);
+    loaded = std::make_unique<nn::Transformer::Loaded>(nn::Transformer::load(ctx, path, nn::LoadMode::Inference));
+    const nn::TransformerConfig& config = std::get<nn::TransformerConfig>(loaded->model.network().config());
+    if (!config.causal) throw std::runtime_error("causal");
+    if (config.vocab_size < llm::speech::kVocab) throw std::runtime_error("vocab");
+    cfg = speech_config(opt);
+  }
   std::mt19937 rng(static_cast<uint32_t>(opt.seed));
   Ends ends = open_ends(opt.from, opt.to);
   Reader in(ends.in_fd);
@@ -795,7 +842,9 @@ int run_tts(int argc, char** argv) {
     std::vector<unsigned char> bytes;
     try {
       const std::string text(reinterpret_cast<const char*>(frame.payload.data()), frame.payload.size());
-      const llm::speech::Wave wave = llm::speech::synthesize(ctx, loaded.model, text, cfg, rng);
+      const llm::speech::Wave wave =
+          qwen_tts ? qwen_tts->synthesize(text, qwen_cfg, rng)
+                   : llm::speech::synthesize(ctx, loaded->model, text, cfg, rng);
       bytes = llm::speech::wav_bytes(wave);
     } catch (const std::exception& error) {
       report_frame(error);

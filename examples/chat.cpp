@@ -1,8 +1,11 @@
 #include "llm/chat_template.hpp"
 #include "llm/generate.hpp"
 #include "llm/tokenizer.hpp"
+#include "tcp_stream.hpp"
 
 #include "nn/transformer.hpp"
+
+#include <unistd.h>
 
 #include <cerrno>
 #include <cmath>
@@ -33,6 +36,8 @@ struct Options {
   std::optional<std::string> once;
   std::optional<bool> thinking;
   llm::ChatWrap wrap = llm::ChatWrap::Dialogue;
+  std::optional<tcp_stream::Endpoint> from;
+  std::optional<tcp_stream::Endpoint> to;
 };
 
 void usage() {
@@ -64,6 +69,12 @@ void usage() {
       "  --chatml                   ChatML turns (<|im_start|>user / assistant)\n"
       "  --template qwen|qwen2.5|qwen3  Basic ChatML or upstream Qwen text prompts\n"
       "  --thinking on|off              Qwen3 thinking mode (default on)\n"
+      "  --from HOST PORT               listen on TCP and read lines from one connection\n"
+      "  --to HOST PORT                 connect over TCP and write reply lines\n"
+      "\n"
+      "--from and --to stream raw newline-delimited UTF-8 lines (no you>/model>\n"
+      "prefixes on the TCP stream). With both, chat listens, connects downstream,\n"
+      "then accepts.\n"
       "\n"
       "The prompt is the transcript, then \"User: \", the line, a newline, and\n"
       "\"Assistant:\". Older turns drop off the front while the encoded prompt plus\n"
@@ -153,6 +164,14 @@ Options parse(int argc, char** argv) {
       const std::string value = need(i, argc, argv);
       if (value != "on" && value != "off") throw std::runtime_error("thinking");
       opt.thinking = value == "on";
+    } else if (flag == "--from") {
+      const std::string host = need(i, argc, argv);
+      const std::string port = need(i, argc, argv);
+      opt.from = tcp_stream::make_endpoint(host, port, "listen");
+    } else if (flag == "--to") {
+      const std::string host = need(i, argc, argv);
+      const std::string port = need(i, argc, argv);
+      opt.to = tcp_stream::make_endpoint(host, port, "connect");
     } else throw std::runtime_error(argv[i]);
   }
   if (help) {
@@ -163,6 +182,7 @@ Options parse(int argc, char** argv) {
     usage();
     throw std::runtime_error("model");
   }
+  if (opt.from && opt.once) throw std::runtime_error("--from");
   if (opt.thinking && opt.wrap != llm::ChatWrap::Qwen3) throw std::runtime_error("thinking requires --template qwen3");
   if (opt.max_new_tokens < 1) throw std::runtime_error("max_new_tokens");
   if (opt.temperature < 0.f) throw std::runtime_error("temperature");
@@ -182,7 +202,7 @@ bool exceeds_context(const llm::Tokenizer& tok, std::string_view prompt, const l
 
 bool take_turn(const llm::Tokenizer& tok, llm::Generator& generator, llm::GenerateConfig cfg,
                std::mt19937& rng, std::vector<llm::ChatTurn>& turns, const std::string& line, int max_seq_len,
-               llm::ChatWrap wrap, bool thinking) {
+               llm::ChatWrap wrap, bool thinking, std::string& shown) {
   std::vector<llm::ChatTurn> kept = turns;
   std::string prompt;
   for (;;) {
@@ -196,17 +216,52 @@ bool take_turn(const llm::Tokenizer& tok, llm::Generator& generator, llm::Genera
   reply = llm::chat_cut_reply(std::move(reply), wrap);
   turns = std::move(kept);
   turns.push_back(llm::ChatTurn{line, reply});
-  std::printf("model> %s\n", llm::chat_shown_reply(reply, wrap).c_str());
-  std::fflush(stdout);
+  shown = llm::chat_shown_reply(reply, wrap);
   return true;
 }
 
 void interact(const llm::Tokenizer& tok, llm::Generator& generator, llm::GenerateConfig cfg,
-              std::mt19937& rng, int max_seq_len, llm::ChatWrap wrap, bool thinking) {
+              std::mt19937& rng, int max_seq_len, llm::ChatWrap wrap, bool thinking,
+              const std::optional<tcp_stream::Endpoint>& from, const std::optional<tcp_stream::Endpoint>& to,
+              const tcp_stream::StreamEnds& ends) {
   std::vector<llm::ChatTurn> turns;
+
+  auto run_line = [&](const std::string& line, std::string& shown) {
+    try {
+      if (!take_turn(tok, generator, cfg, rng, turns, line, max_seq_len, wrap, thinking, shown)) {
+        std::fprintf(stderr, "chat: max_seq_len\n");
+        return false;
+      }
+      return true;
+    } catch (const std::exception& error) {
+      std::fprintf(stderr, "chat: %s\n", error.what());
+      return false;
+    }
+  };
+
+  if (from) {
+    tcp_stream::for_each_line(ends.in_fd, [&](const std::string& line) {
+      if (line == "/quit") return false;
+      if (line == "/reset") {
+        turns.clear();
+        return true;
+      }
+      if (line.empty()) return true;
+      std::string shown;
+      if (!run_line(line, shown)) return true;
+      tcp_stream::write_line(ends.out_fd, shown);
+      return true;
+    });
+    return;
+  }
+
+  const bool show_prompt = !to || ::isatty(STDIN_FILENO) == 1;
+  const bool show_local_reply = !to || (::isatty(STDIN_FILENO) == 1 && ::isatty(STDOUT_FILENO) == 1);
   for (;;) {
-    std::fputs("you> ", stdout);
-    std::fflush(stdout);
+    if (show_prompt) {
+      std::fputs("you> ", stdout);
+      std::fflush(stdout);
+    }
     std::string line;
     if (!std::getline(std::cin, line)) break;
     if (!line.empty() && line.back() == '\r') line.pop_back();
@@ -216,12 +271,14 @@ void interact(const llm::Tokenizer& tok, llm::Generator& generator, llm::Generat
       continue;
     }
     if (line.empty()) continue;
-    try {
-      if (!take_turn(tok, generator, cfg, rng, turns, line, max_seq_len, wrap, thinking)) {
-        std::fprintf(stderr, "chat: max_seq_len\n");
-      }
-    } catch (const std::exception& error) {
-      std::fprintf(stderr, "chat: %s\n", error.what());
+    std::string shown;
+    if (!run_line(line, shown)) continue;
+    if (show_local_reply) {
+      std::printf("model> %s\n", shown.c_str());
+      std::fflush(stdout);
+    }
+    if (to) {
+      tcp_stream::write_line(ends.out_fd, shown);
     }
   }
 }
@@ -229,6 +286,7 @@ void interact(const llm::Tokenizer& tok, llm::Generator& generator, llm::Generat
 }  // namespace
 
 int main(int argc, char** argv) {
+  tcp_stream::ignore_sigpipe();
   try {
     const Options opt = parse(argc, argv);
     const std::filesystem::path model_path = opt.model / "model.bin";
@@ -257,16 +315,25 @@ int main(int argc, char** argv) {
     const bool thinking = opt.thinking.value_or(true);
     std::mt19937 rng(static_cast<uint32_t>(opt.seed));
 
+    if (opt.once && opt.once->empty()) throw std::runtime_error("prompt");
+    tcp_stream::StreamEnds ends = tcp_stream::open_ends(opt.from, opt.to);
+
     if (opt.once) {
-      if (opt.once->empty()) throw std::runtime_error("prompt");
       std::vector<llm::ChatTurn> turns;
-      if (!take_turn(*tok, generator, cfg, rng, turns, *opt.once, max_seq_len, opt.wrap, thinking)) {
+      std::string shown;
+      if (!take_turn(*tok, generator, cfg, rng, turns, *opt.once, max_seq_len, opt.wrap, thinking, shown)) {
         throw std::runtime_error("max_seq_len");
+      }
+      if (opt.to) {
+        tcp_stream::write_line(ends.out_fd, shown);
+      } else {
+        std::printf("model> %s\n", shown.c_str());
+        std::fflush(stdout);
       }
       return 0;
     }
 
-    interact(*tok, generator, cfg, rng, max_seq_len, opt.wrap, thinking);
+    interact(*tok, generator, cfg, rng, max_seq_len, opt.wrap, thinking, opt.from, opt.to, ends);
     return 0;
   } catch (const std::exception& error) {
     std::fprintf(stderr, "chat: %s\n", error.what());

@@ -1,12 +1,15 @@
 #include "llm/data.hpp"
 #include "llm/presets.hpp"
+#include "llm/qwen3_tts.hpp"
 #include "llm/speech.hpp"
 #include "llm/train.hpp"
+#include "tcp_stream.hpp"
 
 #include "nn/context.hpp"
 #include "nn/optim.hpp"
 #include "nn/transformer.hpp"
 
+#include <algorithm>
 #include <cerrno>
 #include <cmath>
 #include <cstdint>
@@ -32,25 +35,32 @@ void usage() {
       "usage: speech --model DIR [TEXT] [options]\n"
       "       speech self-test\n"
       "\n"
-      "DIR holds a causal speech model.bin (vocab >= 1285), or DIR may be the\n"
-      "model.bin file itself. When TEXT is omitted, lines are read from stdin\n"
-      "(/quit stops). Raw signed 16-bit little-endian PCM (16000 Hz mono) is\n"
-      "written to stdout by default, ready for aplay -f S16_LE -r 16000 -c 1.\n"
-      "self-test trains speech::tiny, saves and reloads model.bin, and checks\n"
-      "synthesis.\n"
+      "DIR holds either a converted Qwen3-TTS directory from hf import\n"
+      "(config.json with model_type qwen3_tts, model.bin, tokenizer.json) or\n"
+      "a causal llm::speech model.bin (vocab >= 1285). When TEXT is omitted,\n"
+      "lines are read from stdin (/quit stops). Raw signed 16-bit little-endian\n"
+      "PCM mono is written to stdout by default (24000 Hz for Qwen3-TTS,\n"
+      "16000 Hz for llm::speech). self-test trains speech::tiny, saves and\n"
+      "reloads model.bin, and checks synthesis.\n"
       "\n"
       "  --model DIR             model directory (model.bin) or checkpoint file\n"
       "  --text TEXT             text to synthesize (alternative to positional)\n"
+      "  --speaker NAME          Qwen3-TTS speaker (e.g. ryan, serena, vivian)\n"
+      "  --language NAME         Qwen3-TTS language (default english, or auto)\n"
+      "  --instruct TEXT         optional Qwen3-TTS style instruction\n"
       "  --out FILE.wav          write PCM16 WAV to FILE instead of stdout\n"
       "  -o FILE.wav             short form of --out\n"
       "  --wav                   write PCM16 WAV to stdout instead of raw s16le\n"
-      "  --pause-ms N            silence (ms) between streamed lines (default 0)\n"
-      "  --max-new-tokens N      max voice frames per utterance (default 256)\n"
-      "  --temperature FLOAT     sampling temperature, 0 is greedy (default 0)\n"
-      "  --top-k N               top-k filter, 0 disables (default 0)\n"
-      "  --top-p FLOAT           nucleus filter in (0, 1] (default 1)\n"
-      "  --repeat-penalty FLOAT  repetition penalty (default 1)\n"
-      "  --seed N                RNG seed (default 1)\n",
+      "  --stream-buffer [N]     split long input into fragments up to N bytes (default 200)\n"
+      "  --pause-ms N            silence (ms) between streamed lines or fragments (default 0)\n"
+      "  --max-new-tokens N      max frames per utterance\n"
+      "  --temperature FLOAT     sampling temperature, 0 is greedy\n"
+      "  --top-k N               top-k filter, 0 disables\n"
+      "  --top-p FLOAT           nucleus filter in (0, 1]\n"
+      "  --repeat-penalty FLOAT  repetition penalty\n"
+      "  --seed N                RNG seed (default 1)\n"
+      "  --from HOST PORT        listen on TCP and read UTF-8 text from one connection\n"
+      "  --to HOST PORT          connect over TCP and write audio output\n",
       stderr);
 }
 
@@ -83,23 +93,245 @@ float parse_float(const std::string& text, const char* reason) {
   return value;
 }
 
-void write_full(int fd, const unsigned char* data, size_t n) {
-  while (n > 0) {
-    ssize_t wrote;
-    do {
-      wrote = ::write(fd, data, n);
-    } while (wrote < 0 && errno == EINTR);
-    if (wrote <= 0) throw std::runtime_error("io");
-    data += wrote;
-    n -= static_cast<size_t>(wrote);
+bool is_integer_token(std::string_view text) {
+  if (text.empty()) return false;
+  size_t i = 0;
+  if (text[0] == '+' || text[0] == '-') {
+    if (text.size() == 1) return false;
+    i = 1;
   }
+  for (; i < text.size(); ++i) {
+    if (text[i] < '0' || text[i] > '9') return false;
+  }
+  return true;
 }
+
+bool is_ascii_space(char c) {
+  return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f';
+}
+
+bool is_utf8_cont(char c) {
+  return (static_cast<unsigned char>(c) & 0xC0u) == 0x80u;
+}
+
+size_t utf8_char_len(char c) {
+  const unsigned char b = static_cast<unsigned char>(c);
+  if ((b & 0x80u) == 0u) return 1;
+  if ((b & 0xE0u) == 0xC0u) return 2;
+  if ((b & 0xF0u) == 0xE0u) return 3;
+  if ((b & 0xF8u) == 0xF0u) return 4;
+  return 1;
+}
+
+bool is_cjk_sentence_end(std::string_view s, size_t end) {
+  if (end < 3) return false;
+  const unsigned char b0 = static_cast<unsigned char>(s[end - 3]);
+  const unsigned char b1 = static_cast<unsigned char>(s[end - 2]);
+  const unsigned char b2 = static_cast<unsigned char>(s[end - 1]);
+  // U+3002 。 (E3 80 82), U+FF01 ！ (EF BC 81), U+FF1F ？ (EF BC 9F)
+  return (b0 == 0xE3 && b1 == 0x80 && b2 == 0x82) ||
+         (b0 == 0xEF && b1 == 0xBC && (b2 == 0x81 || b2 == 0x9F));
+}
+
+bool is_cjk_clause_end(std::string_view s, size_t end) {
+  if (end < 3) return false;
+  const unsigned char b0 = static_cast<unsigned char>(s[end - 3]);
+  const unsigned char b1 = static_cast<unsigned char>(s[end - 2]);
+  const unsigned char b2 = static_cast<unsigned char>(s[end - 1]);
+  // U+3001 、 (E3 80 81), U+FF0C ， (EF BC 8C), U+FF1B ； (EF BC 9B), U+FF1A ： (EF BC 9A)
+  return (b0 == 0xE3 && b1 == 0x80 && b2 == 0x81) ||
+         (b0 == 0xEF && b1 == 0xBC && (b2 == 0x8C || b2 == 0x9A || b2 == 0x9B));
+}
+
+std::string trim_ascii(std::string_view s) {
+  size_t begin = 0;
+  while (begin < s.size() && is_ascii_space(s[begin])) ++begin;
+  size_t end = s.size();
+  while (end > begin && is_ascii_space(s[end - 1])) --end;
+  return std::string(s.substr(begin, end - begin));
+}
+
+size_t choose_split(std::string_view s, size_t max_chars, bool flushing) {
+  const size_t limit = std::min(max_chars, s.size());
+
+  // 1. Prefer a sentence boundary ending at or before max_chars.
+  for (size_t i = limit; i-- > 0;) {
+    const char c = s[i];
+    if (c == '.' || c == '!' || c == '?') {
+      size_t end = i + 1;
+      while (end < limit) {
+        const char next = s[end];
+        if (next == '"' || next == '\'' || next == ')' || next == ']') {
+          ++end;
+        } else if (end + 3 <= limit &&
+                   static_cast<unsigned char>(s[end]) == 0xE2 &&
+                   static_cast<unsigned char>(s[end + 1]) == 0x80 &&
+                   (static_cast<unsigned char>(s[end + 2]) == 0x99 ||
+                    static_cast<unsigned char>(s[end + 2]) == 0x9D)) {
+          end += 3;
+        } else {
+          break;
+        }
+      }
+      if (end <= limit && end < s.size() && is_ascii_space(s[end])) {
+        return end;
+      }
+    }
+    if (is_cjk_sentence_end(s, i + 1)) {
+      return i + 1;
+    }
+  }
+
+  // 2. Otherwise prefer a clause boundary.
+  for (size_t i = limit; i-- > 0;) {
+    const char c = s[i];
+    if (c == ',' || c == ';' || c == ':') {
+      const size_t end = i + 1;
+      if (end <= limit && end < s.size() && is_ascii_space(s[end])) {
+        return end;
+      }
+    }
+    if (is_cjk_clause_end(s, i + 1)) {
+      return i + 1;
+    }
+  }
+
+  // 3. Otherwise split at the last whitespace boundary at or before max_chars.
+  for (size_t i = limit; i > 0; --i) {
+    if (i < s.size() && is_ascii_space(s[i])) {
+      return i;
+    }
+  }
+
+  // 4. Fallback: split at the last UTF-8 codepoint boundary <= max_chars.
+  size_t cut = limit;
+  while (cut > 0 && cut < s.size() && is_utf8_cont(s[cut])) {
+    --cut;
+  }
+  if (cut > 0) return cut;
+
+  // First codepoint itself exceeds max_chars; emit one full codepoint once received.
+  const size_t cp_len = utf8_char_len(s[0]);
+  if (s.size() < cp_len && !flushing) return 0;
+  return std::min(s.size(), cp_len);
+}
+
+class StreamTextBuffer {
+ public:
+  StreamTextBuffer(size_t max_chars, bool allow_quit)
+      : max_chars_(max_chars), allow_quit_(allow_quit) {
+    if (max_chars_ < 1) throw std::runtime_error("stream_buffer");
+  }
+
+  bool stopped() const { return stopped_; }
+
+  std::vector<std::string> push(std::string_view chunk) {
+    std::vector<std::string> out;
+    if (stopped_ || chunk.empty()) return out;
+
+    size_t pos = 0;
+    while (pos < chunk.size() && !stopped_) {
+      const size_t nl = chunk.find('\n', pos);
+      const bool has_nl = (nl != std::string_view::npos);
+      const std::string_view seg =
+          has_nl ? chunk.substr(pos, nl - pos) : chunk.substr(pos);
+
+      append_bounded(seg, out);
+
+      if (has_nl) {
+        const std::string trimmed = trim_ascii(buf_);
+        buf_.clear();
+        if (allow_quit_ && !line_had_split_ && trimmed == "/quit") {
+          stopped_ = true;
+          line_had_split_ = false;
+          break;
+        }
+        if (!trimmed.empty()) out.push_back(trimmed);
+        line_had_split_ = false;
+        pos = nl + 1;
+      } else {
+        break;
+      }
+    }
+    return out;
+  }
+
+  std::vector<std::string> flush() {
+    std::vector<std::string> out;
+    if (stopped_) {
+      buf_.clear();
+      return out;
+    }
+    trim_leading();
+    const std::string trimmed = trim_ascii(buf_);
+    if (allow_quit_ && !line_had_split_ && trimmed == "/quit") {
+      buf_.clear();
+      stopped_ = true;
+      line_had_split_ = false;
+      return out;
+    }
+    buf_ = trimmed;
+    while (!buf_.empty()) {
+      if (buf_.size() <= max_chars_) {
+        out.push_back(std::move(buf_));
+        buf_.clear();
+        break;
+      }
+      const size_t cut = choose_split(buf_, max_chars_, /*flushing=*/true);
+      const std::string frag = trim_ascii(std::string_view(buf_).substr(0, cut));
+      buf_.erase(0, cut);
+      trim_leading();
+      if (!frag.empty()) out.push_back(frag);
+    }
+    line_had_split_ = false;
+    return out;
+  }
+
+ private:
+  void trim_leading() {
+    size_t i = 0;
+    while (i < buf_.size() && is_ascii_space(buf_[i])) ++i;
+    if (i > 0) buf_.erase(0, i);
+  }
+
+  void append_bounded(std::string_view seg, std::vector<std::string>& out) {
+    const size_t step = max_chars_ + 4;
+    size_t offset = 0;
+    while (offset < seg.size()) {
+      const size_t take = std::min(step, seg.size() - offset);
+      buf_.append(seg.data() + offset, take);
+      offset += take;
+      drain(out);
+    }
+  }
+
+  void drain(std::vector<std::string>& out) {
+    trim_leading();
+    while (buf_.size() > max_chars_) {
+      const size_t cut = choose_split(buf_, max_chars_, /*flushing=*/false);
+      if (cut == 0) break;
+      const std::string frag = trim_ascii(std::string_view(buf_).substr(0, cut));
+      buf_.erase(0, cut);
+      trim_leading();
+      if (!frag.empty()) {
+        out.push_back(frag);
+        line_had_split_ = true;
+      }
+    }
+  }
+
+  size_t max_chars_;
+  bool allow_quit_;
+  bool stopped_ = false;
+  bool line_had_split_ = false;
+  std::string buf_;
+};
 
 void write_raw_s16le(int fd, const llm::speech::Wave& wave) {
   if (wave.samples.empty()) return;
   const std::vector<unsigned char> encoded = llm::speech::wav_bytes(wave);
   if (encoded.size() < 44u) throw std::runtime_error("wav");
-  write_full(fd, encoded.data() + 44u, encoded.size() - 44u);
+  tcp_stream::write_full(fd, encoded.data() + 44u, encoded.size() - 44u);
 }
 
 std::filesystem::path resolve_model(const std::filesystem::path& path) {
@@ -191,11 +423,65 @@ void run_self_test() {
   if (got_hi != hi_codes || got_lo != lo_codes || wav_hi.size() != 44u + said_hi.samples.size() * 2u) {
     throw std::runtime_error("self-test");
   }
+
+  // Test StreamTextBuffer fragmentation, UTF-8 safety, /quit, and chunk-size invariance.
+  auto collect_chunks = [](std::string_view text, size_t max_chars, size_t chunk_size, bool allow_quit) {
+    StreamTextBuffer buf(max_chars, allow_quit);
+    std::vector<std::string> frags;
+    for (size_t off = 0; off < text.size() && !buf.stopped(); off += chunk_size) {
+      std::vector<std::string> got = buf.push(text.substr(off, std::min(chunk_size, text.size() - off)));
+      frags.insert(frags.end(), got.begin(), got.end());
+    }
+    std::vector<std::string> tail = buf.flush();
+    frags.insert(frags.end(), tail.begin(), tail.end());
+    return frags;
+  };
+
+  // Sentence-boundary preference and chunk-size invariance.
+  const std::string prose =
+      "First sentence ends here. Second sentence is a bit longer! Third one asks? Fourth finishes.";
+  const std::vector<std::string> expected_prose = {
+      "First sentence ends here.",
+      "Second sentence is a bit longer!",
+      "Third one asks? Fourth finishes."};
+  if (collect_chunks(prose, 40, prose.size(), false) != expected_prose ||
+      collect_chunks(prose, 40, 7, false) != expected_prose ||
+      collect_chunks(prose, 40, 1, false) != expected_prose) {
+    throw std::runtime_error("self-test");
+  }
+
+  // Clause and word-boundary splitting on long unpunctuated streams.
+  const std::vector<std::string> clause_frags =
+      collect_chunks("alpha beta, gamma delta epsilon zeta", 16, 5, false);
+  if (clause_frags != std::vector<std::string>{"alpha beta,", "gamma delta", "epsilon zeta"}) {
+    throw std::runtime_error("self-test");
+  }
+
+  // Multi-byte UTF-8 boundary safety (CJK sentence enders and tight buffer).
+  const std::string cjk = "你好世界。再见朋友！";
+  const std::vector<std::string> cjk_frags = collect_chunks(cjk, 18, 2, false);
+  if (cjk_frags != std::vector<std::string>{"你好世界。", "再见朋友！"}) {
+    throw std::runtime_error("self-test");
+  }
+  const std::vector<std::string> tight_utf8 = collect_chunks("a中b", 2, 1, false);
+  if (tight_utf8 != std::vector<std::string>{"a", "中", "b"}) {
+    throw std::runtime_error("self-test");
+  }
+
+  // Newlines, blank lines, and /quit stopping on stdin.
+  const std::vector<std::string> quit_frags =
+      collect_chunks("first line\r\n\nsecond line\n/quit\nignored line\n", 64, 3, true);
+  if (quit_frags != std::vector<std::string>{"first line", "second line"}) {
+    throw std::runtime_error("self-test");
+  }
+
+  tcp_stream::self_test_loopback();
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
+  tcp_stream::ignore_sigpipe();
   try {
     if (argc < 2) {
       usage();
@@ -219,16 +505,25 @@ int main(int argc, char** argv) {
     std::filesystem::path model_arg;
     std::optional<std::string> text_arg;
     std::optional<std::filesystem::path> out_file;
+    std::optional<tcp_stream::Endpoint> from;
+    std::optional<tcp_stream::Endpoint> to;
+    std::string speaker;
+    std::string language = "english";
+    std::string instruct;
+    bool saw_speaker = false;
+    bool saw_language = false;
+    bool saw_instruct = false;
     bool wav_stdout = false;
     bool saw_model = false;
+    bool stream_buffer = false;
+    size_t stream_buffer_size = 200;
     int pause_ms = 0;
     int seed = 1;
-    llm::speech::SpeechConfig cfg;
-    cfg.max_new_tokens = 256;
-    cfg.temperature = 0.f;
-    cfg.top_k = 0;
-    cfg.top_p = 1.f;
-    cfg.repetition_penalty = 1.f;
+    std::optional<int> opt_max_tokens;
+    std::optional<float> opt_temperature;
+    std::optional<int> opt_top_k;
+    std::optional<float> opt_top_p;
+    std::optional<float> opt_repeat_penalty;
 
     for (int i = 1; i < argc; ++i) {
       const std::string flag = argv[i];
@@ -238,24 +533,47 @@ int main(int argc, char** argv) {
       } else if (flag == "--text") {
         if (text_arg) throw std::runtime_error(flag);
         text_arg = need(i, argc, argv);
+      } else if (flag == "--speaker") {
+        speaker = need(i, argc, argv);
+        saw_speaker = true;
+      } else if (flag == "--language") {
+        language = need(i, argc, argv);
+        saw_language = true;
+      } else if (flag == "--instruct") {
+        instruct = need(i, argc, argv);
+        saw_instruct = true;
       } else if (flag == "--out" || flag == "-o") {
         out_file = need(i, argc, argv);
       } else if (flag == "--wav") {
         wav_stdout = true;
+      } else if (flag == "--stream-buffer") {
+        stream_buffer = true;
+        if (i + 1 < argc && is_integer_token(argv[i + 1])) {
+          stream_buffer_size =
+              static_cast<size_t>(parse_int(need(i, argc, argv), 1, 1000000, "stream_buffer"));
+        }
       } else if (flag == "--pause-ms") {
         pause_ms = parse_int(need(i, argc, argv), 0, 600000, "pause_ms");
       } else if (flag == "--max-new-tokens") {
-        cfg.max_new_tokens = parse_int(need(i, argc, argv), 1, 1000000, "max_new_tokens");
+        opt_max_tokens = parse_int(need(i, argc, argv), 1, 1000000, "max_new_tokens");
       } else if (flag == "--temperature") {
-        cfg.temperature = parse_float(need(i, argc, argv), "temperature");
+        opt_temperature = parse_float(need(i, argc, argv), "temperature");
       } else if (flag == "--top-k") {
-        cfg.top_k = parse_int(need(i, argc, argv), 0, std::numeric_limits<int>::max(), "top_k");
+        opt_top_k = parse_int(need(i, argc, argv), 0, std::numeric_limits<int>::max(), "top_k");
       } else if (flag == "--top-p") {
-        cfg.top_p = parse_float(need(i, argc, argv), "top_p");
+        opt_top_p = parse_float(need(i, argc, argv), "top_p");
       } else if (flag == "--repeat-penalty") {
-        cfg.repetition_penalty = parse_float(need(i, argc, argv), "repetition_penalty");
+        opt_repeat_penalty = parse_float(need(i, argc, argv), "repetition_penalty");
       } else if (flag == "--seed") {
         seed = parse_int(need(i, argc, argv), std::numeric_limits<int>::min(), std::numeric_limits<int>::max(), "seed");
+      } else if (flag == "--from") {
+        const std::string host = need(i, argc, argv);
+        const std::string port = need(i, argc, argv);
+        from = tcp_stream::make_endpoint(host, port, "listen");
+      } else if (flag == "--to") {
+        const std::string host = need(i, argc, argv);
+        const std::string port = need(i, argc, argv);
+        to = tcp_stream::make_endpoint(host, port, "connect");
       } else if (!flag.empty() && flag[0] == '-') {
         throw std::runtime_error(flag);
       } else if (text_arg) {
@@ -269,26 +587,70 @@ int main(int argc, char** argv) {
       return 2;
     }
     if (out_file && wav_stdout) throw std::runtime_error("--wav");
-    validate_cfg(cfg);
+    if (from && text_arg) throw std::runtime_error("--from");
+    if (to && out_file) throw std::runtime_error("--to");
 
-    const std::filesystem::path model_path = resolve_model(model_arg);
     nn::Context ctx;
-    nn::Transformer::Loaded loaded = nn::Transformer::load(ctx, model_path, nn::LoadMode::Inference);
-    const nn::TransformerConfig& model_cfg = std::get<nn::TransformerConfig>(loaded.model.network().config());
-    if (!model_cfg.causal) throw std::runtime_error("causal");
-    if (model_cfg.vocab_size < llm::speech::kVocab) throw std::runtime_error("vocab");
+    std::unique_ptr<llm::qwen3_tts::Model> qwen_tts;
+    std::unique_ptr<nn::Transformer::Loaded> codec_loaded;
+    llm::qwen3_tts::Config qwen_cfg;
+    llm::speech::SpeechConfig codec_cfg;
+    int out_sample_rate = llm::speech::kSampleRate;
+
+    if (llm::qwen3_tts::is_qwen3_tts_directory(model_arg)) {
+      qwen_cfg.speaker = speaker;
+      qwen_cfg.language = language;
+      qwen_cfg.instruct = instruct;
+      if (opt_max_tokens) qwen_cfg.max_new_tokens = *opt_max_tokens;
+      if (opt_temperature) {
+        qwen_cfg.temperature = *opt_temperature;
+        qwen_cfg.subtalker_temperature = *opt_temperature;
+      }
+      if (opt_top_k) {
+        qwen_cfg.top_k = *opt_top_k;
+        qwen_cfg.subtalker_top_k = *opt_top_k;
+      }
+      if (opt_top_p) {
+        qwen_cfg.top_p = *opt_top_p;
+        qwen_cfg.subtalker_top_p = *opt_top_p;
+      }
+      if (opt_repeat_penalty) qwen_cfg.repetition_penalty = *opt_repeat_penalty;
+      qwen_tts = llm::qwen3_tts::Model::load(ctx, model_arg);
+      out_sample_rate = qwen_tts->sample_rate();
+    } else {
+      if (saw_speaker) throw std::runtime_error("speaker");
+      if (saw_language) throw std::runtime_error("language");
+      if (saw_instruct) throw std::runtime_error("instruct");
+      codec_cfg.max_new_tokens = opt_max_tokens.value_or(256);
+      codec_cfg.temperature = opt_temperature.value_or(0.f);
+      codec_cfg.top_k = opt_top_k.value_or(0);
+      codec_cfg.top_p = opt_top_p.value_or(1.f);
+      codec_cfg.repetition_penalty = opt_repeat_penalty.value_or(1.f);
+      validate_cfg(codec_cfg);
+      const std::filesystem::path model_path = resolve_model(model_arg);
+      codec_loaded = std::make_unique<nn::Transformer::Loaded>(
+          nn::Transformer::load(ctx, model_path, nn::LoadMode::Inference));
+      const nn::TransformerConfig& model_cfg =
+          std::get<nn::TransformerConfig>(codec_loaded->model.network().config());
+      if (!model_cfg.causal) throw std::runtime_error("causal");
+      if (model_cfg.vocab_size < llm::speech::kVocab) throw std::runtime_error("vocab");
+    }
+
+    tcp_stream::StreamEnds ends = tcp_stream::open_ends(from, to);
 
     std::mt19937 rng(static_cast<uint32_t>(seed));
     const size_t pause_samples =
-        static_cast<size_t>(static_cast<int64_t>(llm::speech::kSampleRate) * pause_ms / 1000);
+        static_cast<size_t>(static_cast<int64_t>(out_sample_rate) * pause_ms / 1000);
     const bool buffer_wav = out_file.has_value() || wav_stdout;
     llm::speech::Wave combined;
-    combined.sample_rate = llm::speech::kSampleRate;
+    combined.sample_rate = out_sample_rate;
     bool emitted_any = false;
 
     auto speak_one = [&](std::string_view text) {
       if (text.empty()) return;
-      const llm::speech::Wave wave = llm::speech::synthesize(ctx, loaded.model, text, cfg, rng);
+      const llm::speech::Wave wave =
+          qwen_tts ? qwen_tts->synthesize(text, qwen_cfg, rng)
+                   : llm::speech::synthesize(ctx, codec_loaded->model, text, codec_cfg, rng);
       if (buffer_wav) {
         if (emitted_any && pause_samples > 0) {
           combined.samples.insert(combined.samples.end(), pause_samples, 0.f);
@@ -297,32 +659,58 @@ int main(int argc, char** argv) {
       } else {
         if (emitted_any && pause_samples > 0) {
           llm::speech::Wave gap;
-          gap.sample_rate = llm::speech::kSampleRate;
+          gap.sample_rate = out_sample_rate;
           gap.samples.assign(pause_samples, 0.f);
-          write_raw_s16le(STDOUT_FILENO, gap);
+          write_raw_s16le(ends.out_fd, gap);
         }
-        write_raw_s16le(STDOUT_FILENO, wave);
+        write_raw_s16le(ends.out_fd, wave);
       }
       emitted_any = true;
     };
 
     if (text_arg) {
-      speak_one(*text_arg);
-    } else {
-      std::string line;
-      while (std::getline(std::cin, line)) {
-        if (!line.empty() && line.back() == '\r') line.pop_back();
-        if (line == "/quit") break;
-        if (line.empty()) continue;
-        speak_one(line);
+      if (stream_buffer) {
+        StreamTextBuffer buffer(stream_buffer_size, /*allow_quit=*/false);
+        for (const std::string& frag : buffer.push(*text_arg)) {
+          speak_one(frag);
+        }
+        for (const std::string& frag : buffer.flush()) {
+          speak_one(frag);
+        }
+      } else {
+        speak_one(*text_arg);
       }
+    } else if (stream_buffer) {
+      StreamTextBuffer buffer(stream_buffer_size, /*allow_quit=*/true);
+      char raw[4096];
+      while (!buffer.stopped()) {
+        ssize_t n;
+        do {
+          n = ::read(ends.in_fd, raw, sizeof(raw));
+        } while (n < 0 && errno == EINTR);
+        if (n < 0) throw std::runtime_error("io");
+        if (n == 0) break;
+        for (const std::string& frag : buffer.push(std::string_view(raw, static_cast<size_t>(n)))) {
+          speak_one(frag);
+        }
+      }
+      for (const std::string& frag : buffer.flush()) {
+        speak_one(frag);
+      }
+    } else {
+      tcp_stream::for_each_line(ends.in_fd, [&](const std::string& line) {
+        if (line == "/quit") return false;
+        if (line.empty()) return true;
+        speak_one(line);
+        return true;
+      });
     }
 
     if (out_file) {
       llm::speech::write_wav(*out_file, combined);
     } else if (wav_stdout) {
       const std::vector<unsigned char> bytes = llm::speech::wav_bytes(combined);
-      write_full(STDOUT_FILENO, bytes.data(), bytes.size());
+      tcp_stream::write_full(ends.out_fd, bytes.data(), bytes.size());
     }
     return 0;
   } catch (const std::exception& error) {
