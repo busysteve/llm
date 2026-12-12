@@ -1,6 +1,6 @@
 # Code structure
 
-`llm` is the text, the presets, the training loop, and the speech codec. `nn` is the tensors, the layers, the transformer, the loss, and AdamW. Public headers under `include/llm/` do not include CUDA, HIP, OpenCL, Metal, or SYCL headers. The static library `llm` links the CMake target `nn` and pthread.
+`llm` is the text, the presets, the training loop, the speech codec, and the Whisper loader. `nn` is the tensors, the layers, the transformer, the loss, and AdamW. Public headers under `include/llm/` do not include CUDA, HIP, OpenCL, Metal, or SYCL headers. The static library `llm` links the CMake target `nn` and pthread.
 
 `./build.sh` selects the sibling that supplies `nn`. The marker is a file in that sibling:
 
@@ -25,6 +25,7 @@ graph TD
     Lib --> RL
     Lib --> Gen
     Lib --> Speech
+    Lib --> Whisper
     Lib --> NN["libnn.a"]
 
     subgraph Modules["include/llm and src"]
@@ -36,6 +37,7 @@ graph TD
         RL["rl.hpp / rl.cpp<br/>RlTrainer"]
         Gen["generate.hpp / generate.cpp<br/>Generator"]
         Speech["speech.hpp / speech.cpp<br/>WAV, voice codes, transcribe"]
+        Whisper["whisper.hpp / whisper.cpp<br/>log-mel, encoder, decoder"]
     end
 
     Tok --> Bpe
@@ -47,6 +49,8 @@ graph TD
     Gen --> NN
     Speech --> Gen
     Speech --> NN
+    Whisper --> Tok
+    Whisper --> NN
     Presets --> NN
 ```
 
@@ -65,6 +69,7 @@ graph TD
 | `include/llm/generate.hpp` | `src/generate.cpp` | `sample_token` and `Generator::generate` |
 | `include/llm/chatml.hpp` | `src/chatml.cpp` | ChatML documents, the user prompt, and the reply cut |
 | `include/llm/speech.hpp` | `src/speech.cpp` | PCM WAV, in-memory WAV bytes, voice codes, listen and speak prompts, `transcribe`, and `synthesize` |
+| `include/llm/whisper.hpp` | `src/whisper.cpp` | Whisper log-mel, the safetensors loader, the encoder, the decoder, and greedy `transcribe` |
 
 `presets.cpp` fills a config. It does not construct a `Transformer`. The caller passes that config to `nn::Transformer`.
 
@@ -123,11 +128,11 @@ sequenceDiagram
 
 ## Examples and tests
 
-The examples are separate executables. They are not part of `libllm.a`. The training, chat, voice, and pipe programs link `llm`. `gguf`, `hf`, and `openface` do not.
+The examples are separate executables. They are not part of `libllm.a`. The training, chat, voice, pipe, and whisper programs link `llm`. `gguf`, `hf`, and `openface` do not.
 
 | Target | Source | Role |
 |---|---|---|
-| `llm_tests` | `tests/test_bpe.cpp`, `test_hf_tokenizer.cpp`, `test_chatml.cpp`, `test_data.cpp`, `test_train.cpp`, `test_rl.cpp`, `test_speech.cpp` | Tokenizer, Hugging Face tokenizer, ChatML documents, dataset, presets, trainer, generator, policy gradient, speech codec |
+| `llm_tests` | `tests/test_bpe.cpp`, `test_hf_tokenizer.cpp`, `test_chatml.cpp`, `test_data.cpp`, `test_train.cpp`, `test_rl.cpp`, `test_speech.cpp`, `test_whisper.cpp` | Tokenizer, Hugging Face tokenizer, ChatML documents, dataset, presets, trainer, generator, policy gradient, speech codec, Whisper |
 | `train_tiny` | `examples/train_tiny.cpp` | Acceptance train of `presets::tiny` |
 | `train_bench` | `examples/train_bench.cpp` | Time eight steps of `presets::tiny` |
 | `train_chat` | `examples/train_chat.cpp` | Train `tiny` and `bert_tiny` on one dialogue tokenizer |
@@ -140,6 +145,7 @@ The examples are separate executables. They are not part of `libllm.a`. The trai
 | `hf` | `examples/hf.cpp` | Convert a Hugging Face snapshot to `model.bin` |
 | `openface` | `examples/openface.cpp` | Download a witnessed OpenFace snapshot for `hf import` |
 | `voice` | `examples/voice.cpp` | Train `speech::tiny`, then transcribe and speak two tones |
+| `whisper` | `examples/whisper.cpp` | Transcribe a WAV file with a Whisper snapshot |
 | `pipe` | `examples/pipe.cpp` | Stack `stt`, `text`, and `tts` on stdin and stdout, or over TCP |
 
 `gguf` and `hf` read and write checkpoint bytes themselves. They do not go through `Trainer`. `openface` downloads catalog files over HTTPS and does not go through `Trainer`. On a CUDA build, `llm_tests` defines `LLM_NN_CUDA` and reads an `IndexTensor` with `cudaMemcpy`. The OpenCL, ROCm, Arc, and AGX builds use `IndexTensor::to_host()`.

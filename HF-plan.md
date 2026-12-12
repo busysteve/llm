@@ -200,6 +200,6 @@ Each step is one reviewable change. Later steps depend on earlier ones. nn steps
 
 ## Out of scope
 
-MoE, Gemma and Gemma 2, vision or multimodal checkpoints, quantized matmul, unigram SentencePiece, a Jinja engine, and true tied embeddings. `gguf from` remains the GGUF path. It is not rewritten into the safetensors reader. Finetune of a copied tied head is allowed and is not numerically the same as a tied update.
+MoE, Gemma and Gemma 2, vision or multimodal checkpoints, quantized matmul, unigram SentencePiece, a Jinja engine, and true tied embeddings. `gguf from` remains the GGUF path. It is not rewritten into the safetensors reader. Finetune of a copied tied head is allowed and is not numerically the same as a tied update. Whisper is loaded by `llm::whisper` and stays outside this converter.
 
 

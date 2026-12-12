@@ -1,6 +1,6 @@
 # llm
 
-A C++17 library for small decoder-only language models and a BERT encoder, built beside [`nnCUDA`](../nnCUDA). This tree is the tokenizer, the token dataset, transformer presets, the trainer, an optional reinforcement-learning trainer, the generator, and a speech codec that runs text-to-voice and voice-to-text on the same causal model.
+A C++17 library for small decoder-only language models and a BERT encoder, built beside [`nnCUDA`](../nnCUDA). This tree is the tokenizer, the token dataset, transformer presets, the trainer, an optional reinforcement-learning trainer, the generator, a speech codec that runs text-to-voice and voice-to-text on the same causal model, and a loader for Whisper speech-to-text snapshots.
 
 Public headers live under `include/llm/` and do not include CUDA, HIP, OpenCL, Metal, or SYCL headers. The `llm` target links `nn` and pthread. That library is the CUDA tree [`nnCUDA`](../nnCUDA), the OpenCL tree [`nnCL`](../nnCL), the ROCm tree [`nnROCm`](../nnROCm), the Intel Arc tree [`nnArc`](../nnArc), the Apple AGX tree [`nnAGX`](../nnAGX), or the multithreaded CPU tree [`nnCPU`](../nnCPU).
 
@@ -55,9 +55,10 @@ cmake --build build -j --target hf
 cmake --build build -j --target openface
 cmake --build build -j --target voice
 cmake --build build -j --target pipe
+cmake --build build -j --target whisper
 ```
 
-`train_tiny` is the acceptance example. It is not part of `llm_tests`. `train_bench` times eight steps of `presets::tiny` after one warmup step and prints tokens per second. It is not part of `llm_tests`. `train_data` trains from a list of text files or from every regular file under a directory, writes `tokenizer.bpe` and `model.bin`, then loads those files and generates. SIGINT saves that checkpoint, `--resume` continues the same run, `--lr-new` with `--resume` starts a new learning-rate schedule at step 1, `--reuse-tokens` starts a new model on the saved tokens, `--tokenize-only` writes those tokens and exits before the model, `--dir` reads every regular file under a directory, and `--stdin` reads one document from standard input. `--layers`, `--d-model`, `--heads`, `--d-ff`, `--max-seq`, `--kv-heads`, and `--head-dim` override the selected preset's sizes. `chat` loads that directory and continues a `User:` / `Assistant:` transcript, with `--chatml` or `--template qwen` continues a ChatML transcript, or with `--plain` continues the line as a prompt. `train_data --chatml` and `finetune --chatml` split a ChatML file into documents. `finetune` keeps training one of those checkpoints on a new file list. `reinforce` updates a causal checkpoint from a caller-supplied reward. `gguf` converts `model.bin` to an `nnllm` GGUF and back, can write a llama.cpp GGUF from the same checkpoint, and can convert a public llama.cpp GGUF into a `chat` directory. `hf` converts a Hugging Face snapshot to `model.bin`. `openface` downloads a witnessed model snapshot from the OpenFace catalog into a directory `hf import` reads. `voice` trains `speech::tiny` on two tones, transcribes them, and speaks the words back. `pipe` stacks a speech-to-text model, a text model, and a text-to-speech model on stdin and stdout, or across TCP. Walkthroughs: [train_tiny](examples/train_tiny.md), [train_bench](examples/train_bench.md), [train_chat](examples/train_chat.md), [train_bert_chat](examples/train_bert_chat.md), [train_data](examples/train_data.md), [chat](examples/chat.md), [finetune](examples/finetune.md), [reinforce](examples/reinforce.md), [gguf](examples/gguf.md), [hf](examples/hf.md), [openface](examples/openface.md), [voice](examples/voice.md), [pipe](examples/pipe.md). Library details are in [USAGE.md](USAGE.md). Terms, acronyms, and processes are in [docs/glossary.md](docs/glossary.md). The source layout is in [docs/code-structure.md](docs/code-structure.md).
+`train_tiny` is the acceptance example. It is not part of `llm_tests`. `train_bench` times eight steps of `presets::tiny` after one warmup step and prints tokens per second. It is not part of `llm_tests`. `train_data` trains from a list of text files or from every regular file under a directory, writes `tokenizer.bpe` and `model.bin`, then loads those files and generates. SIGINT saves that checkpoint, `--resume` continues the same run, `--lr-new` with `--resume` starts a new learning-rate schedule at step 1, `--reuse-tokens` starts a new model on the saved tokens, `--tokenize-only` writes those tokens and exits before the model, `--dir` reads every regular file under a directory, and `--stdin` reads one document from standard input. `--layers`, `--d-model`, `--heads`, `--d-ff`, `--max-seq`, `--kv-heads`, and `--head-dim` override the selected preset's sizes. `chat` loads that directory and continues a `User:` / `Assistant:` transcript, with `--chatml` or `--template qwen` continues a ChatML transcript, or with `--plain` continues the line as a prompt. `train_data --chatml` and `finetune --chatml` split a ChatML file into documents. `finetune` keeps training one of those checkpoints on a new file list. `reinforce` updates a causal checkpoint from a caller-supplied reward. `gguf` converts `model.bin` to an `nnllm` GGUF and back, can write a llama.cpp GGUF from the same checkpoint, and can convert a public llama.cpp GGUF into a `chat` directory. `hf` converts a Hugging Face snapshot to `model.bin`. `openface` downloads a witnessed model snapshot from the OpenFace catalog into a directory `hf import` reads. `voice` trains `speech::tiny` on two tones, transcribes them, and speaks the words back. `whisper` transcribes a WAV file from a Hugging Face Whisper snapshot. `pipe` stacks a speech-to-text model, a text model, and a text-to-speech model on stdin and stdout, or across TCP. Walkthroughs: [train_tiny](examples/train_tiny.md), [train_bench](examples/train_bench.md), [train_chat](examples/train_chat.md), [train_bert_chat](examples/train_bert_chat.md), [train_data](examples/train_data.md), [chat](examples/chat.md), [finetune](examples/finetune.md), [reinforce](examples/reinforce.md), [gguf](examples/gguf.md), [hf](examples/hf.md), [openface](examples/openface.md), [voice](examples/voice.md), [whisper](examples/whisper.md), [pipe](examples/pipe.md). Library details are in [USAGE.md](USAGE.md). Terms, acronyms, and processes are in [docs/glossary.md](docs/glossary.md). The source layout is in [docs/code-structure.md](docs/code-structure.md).
 
 For dense Qwen3 and Qwen2.5, see the [Hugging Face import and verification workflow](examples/hf.md#run-qwen-from-a-pinned-snapshot). `chat`, `finetune`, and `reinforce` read the imported tokenizer, and `gguf llama` embeds it into a [standalone GGUF for sharing](examples/gguf.md#share-a-qwen-gguf-on-hugging-face).
 
@@ -75,6 +76,7 @@ include/llm/rl.hpp          policy gradient and RlTrainer
 include/llm/generate.hpp    Generator and sample_token
 include/llm/chatml.hpp      ChatML documents and the user prompt
 include/llm/speech.hpp      voice codec, prompts, transcribe, and synthesize
+include/llm/whisper.hpp     Whisper log-mel, loader, and greedy transcription
 src/bpe.cpp                 byte-level BPE, train, and the LPB1 file
 src/hf_tokenizer.cpp        Hugging Face tokenizer.json byte-level BPE
 src/data.cpp                token file and next-token batches
@@ -84,6 +86,7 @@ src/rl.cpp                  host policy gradient and the reinforcement-learning 
 src/generate.cpp            prefill, sample, decode_step, and a masked forward for an encoder
 src/chatml.cpp              ChatML documents, the user prompt, and the reply cut
 src/speech.cpp              WAV, frame codes, and the speech sampler
+src/whisper.cpp             Hugging Face Whisper snapshot, encoder, and decoder
 examples/train_tiny.cpp     acceptance train and generate
 examples/train_tiny.md      how to run train_tiny
 examples/train_bench.cpp    time eight steps of presets::tiny
@@ -108,6 +111,8 @@ examples/openface.cpp       download a witnessed OpenFace model snapshot
 examples/openface.md        how to pull a snapshot for hf import
 examples/voice.cpp          train a tiny speech model, then listen and speak
 examples/voice.md           how to run voice
+examples/whisper.cpp        transcribe a WAV file with a Whisper snapshot
+examples/whisper.md         how to run whisper
 examples/pipe.cpp           stack stt, text, and tts on stdin/stdout or TCP
 examples/pipe.md            how to run pipe
 tests/test_bpe.cpp          tokenizer tests
@@ -116,6 +121,7 @@ tests/test_data.cpp         dataset tests
 tests/test_train.cpp        presets, trainer, and generator tests
 tests/test_rl.cpp           policy gradient and RlTrainer tests
 tests/test_speech.cpp       codec, prompts, and a speech overfit
+tests/test_whisper.cpp      log-mel, a planted Whisper snapshot, and rejected configs
 docs/llama-base-architecture.md  Mermaid diagram of llama_base
 docs/qwen-base-architecture.md   Mermaid diagram of qwen_base
 docs/gpt2-base-architecture.md   Mermaid diagram of gpt2_base
@@ -222,6 +228,10 @@ tiny fits in 12 GB. Suggested batches are `(8, 512)` and `(16, 256)`. small is t
 
 `listen_document` is `LISTEN`, the codes, `TEXT`, the text bytes, `EOS`. `speak_document` is `SPEAK`, the text bytes, `VOICE`, the codes, `EOS`. `Trainer::fit` trains those ids with `eos_id` set to the speech EOS, the same way it trains text. `transcribe` prefills `LISTEN` plus the codes plus `TEXT` and samples text bytes. `synthesize` prefills `SPEAK` plus the bytes plus `VOICE` and samples voice codes, then decodes them to a wave. Both leave the model in eval mode. The walkthrough is [examples/voice.md](examples/voice.md).
 
+## Whisper
+
+`whisper::Model::load` reads a Hugging Face Whisper directory: `config.json`, `tokenizer.json`, and `model.safetensors` or `model.safetensors.index.json`. Audio is resampled to 16 kHz. Each window is `160 * 2 * max_source_positions` samples, zero-padded, and turned into log-mel features with a 400-point FFT and hop 160. Decoding is greedy. A leading space on the transcript is removed. The walkthrough is [examples/whisper.md](examples/whisper.md).
+
 ## Pipe
 
-`pipe` runs those stages from the shell. `stt` turns a WAV frame into text, `text` continues a chat transcript, and `tts` turns that text into a WAV frame. `lines`, `cat`, `wav`, `raw`, and `play` convert between frames and ordinary stdin or stdout. `--from` and `--to` carry the same frames over one TCP connection. `send` and `recv` copy the frames between processes. The walkthrough is [examples/pipe.md](examples/pipe.md).
+`pipe` runs those stages from the shell. `stt` turns a WAV frame into text, `text` continues a chat transcript, and `tts` turns that text into a WAV frame. `stt` loads a Whisper snapshot when `config.json` says `whisper`, and loads `model.bin` for the speech codec. `lines`, `cat`, `wav`, `raw`, and `play` convert between frames and ordinary stdin or stdout. `--from` and `--to` carry the same frames over one TCP connection. `send` and `recv` copy the frames between processes. The walkthrough is [examples/pipe.md](examples/pipe.md).

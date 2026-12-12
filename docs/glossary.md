@@ -682,6 +682,10 @@ A pull of each decayed parameter toward zero, applied by [AdamW](#adamw) beside 
 
 Using one matrix as both the token [embedding](#embedding) and the [LM head](#lm-head). This library keeps them [untied](#untied-embeddings).
 
+### Whisper
+
+An encoder-decoder speech-to-text model. `llm::whisper::Model::load` reads a Hugging Face snapshot: `config.json`, `tokenizer.json`, and `model.safetensors` or `model.safetensors.index.json`. Audio is resampled to 16 kHz. The front end is a 400-point FFT with hop 160. Each window is `160 * 2 * max_source_positions` samples and is zero-padded before the transform. Decoding is greedy. A leading space is removed from the joined transcript. `whisper` and `pipe stt` load the snapshot from that directory.
+
 ## Z
 
 ### zero_grad

@@ -399,8 +399,30 @@ The vocabulary is `speech::kVocab` (1285). Ids `0 .. 1023` are voice codes: `pit
 
 `examples/voice.cpp` trains `speech::tiny` on an 80 ms pair for "hi" and another for "lo", then transcribes and speaks both. The walkthrough is [examples/voice.md](examples/voice.md).
 
+## Whisper
+
+Header: `llm/whisper.hpp`
+
+```cpp
+std::unique_ptr<llm::whisper::Model> model = llm::whisper::Model::load(ctx, "whisper-tiny");
+llm::whisper::Config cfg;
+cfg.language = "en";
+cfg.task = "transcribe";
+std::string text = model->transcribe(llm::speech::read_wav("take.wav"), cfg);
+```
+
+`is_whisper_directory` is true when `config.json` parses and `model_type` is `whisper`. `load` reads that file, `tokenizer.json`, and `model.safetensors` or the shards named by `model.safetensors.index.json`. F32, F16, and BF16 weights widen to float32. The context must outlive the model. `activation_function`, when present, must be `gelu` (the erf form). `num_mel_bins` is 80 or 128 in the official snapshots and must be in `1 .. 512`. Encoder and decoder head counts must divide `d_model`.
+
+The front end is 16 kHz. `log_mel` uses a 400-point FFT, hop 160, a periodic Hann window, reflect padding of 200 samples, Slaney mel filters, and `log10` clamped to 8 decades then scaled by `(x + 4) / 4`. Silence is -1.5. `transcribe` resamples to 16 kHz, splits the audio into windows of `kHop * 2 * max_source_positions` samples, and zero-pads each window before the FFT. Each window is decoded on its own and the strings are joined. One leading ASCII space is removed from that text.
+
+Two host convolutions, kernel 3 and padding 1, map the mel spectrogram to the encoder width. The second convolution has stride 2. Each encoder block is pre-norm LayerNorm, bidirectional attention, and an erf GELU feed-forward. Each decoder block is causal self-attention through the KV cache, cross-attention onto the encoder states, and the same feed-forward. Position vectors are the checkpoint tables. The decoder prompt is `<|startoftranscript|>`, an optional language token, the task token, and `<|notimestamps|>`. Sampling is greedy, and the lowest index wins a tie. `<|endoftext|>` stops the loop and is not decoded. `suppress_tokens` stays masked for the whole loop, with `<|endoftext|>` left available so the loop can stop. `begin_suppress_tokens` is applied to the first sampled token, and that mask keeps `<|endoftext|>` when the config lists it. Timestamp ids from `<|0.00|>` to the end of the vocabulary stay masked. `max_new_tokens` of 0 uses the remaining decoder positions. A larger request is capped at those positions. `language` is `auto` or a lowercase code of two or three letters. `en` with no `<|en|>` token omits the language id. `task` is `transcribe` or `translate`.
+
+A missing directory or weight file throws `std::runtime_error("model")`. A `model_type` other than `whisper`, an activation other than `gelu`, a mel count above 512, or a head count that does not divide `d_model` throws `("architecture")`. A missing or non-positive hyperparameter throws `("config")`. Bad JSON throws `("json")`. A weight of the wrong rank, shape, or finite value throws `("tensor")`. A dtype other than F32, F16, or BF16 throws `("dtype")`. A tokenizer that does not load, or whose vocab size differs from `vocab_size`, throws `("tokenizer")`. A preprocessor FFT, hop, rate, mel count, or chunk length that disagrees with this front end throws `("mel")`. `transcribe` throws `std::invalid_argument("language")`, `("task")`, `("max_new_tokens")`, `("wav")`, `("wave")`, or `("sample_rate")` for those arguments. A logit row of the wrong length throws `std::runtime_error("logits")`.
+
+`self_test` sets the context activation dtype to float32, writes a one-layer snapshot under a temporary directory, and checks that silence transcribes as `hi`. `examples/whisper.cpp` prints the transcript of one WAV file. The walkthrough is [examples/whisper.md](examples/whisper.md).
+
 ## Pipe
 
 `examples/pipe.cpp` is the stdin and stdout pipeline. Stages exchange frames. A frame is little-endian: four bytes `LMP1`, one kind byte (`1` text, `2` WAV), three zero bytes, a `uint32` payload length, then the payload. The payload is at most 64 MiB. A text payload is UTF-8. A WAV payload is a PCM16 file.
 
-`stt` reads WAV frames and writes text. `text` reads text and writes text, and keeps the chat transcript for the life of the process. `tts` reads text and writes WAV. `lines`, `cat`, `wav`, `raw`, and `play` convert between frames and ordinary stdin or stdout. `send` and `recv` copy frames over one TCP connection. `--from HOST PORT` listens and reads. `--to HOST PORT` connects and writes. A stage with both listens, connects downstream, then accepts. The walkthrough is [examples/pipe.md](examples/pipe.md).
+`stt` reads WAV frames and writes text. It loads a Whisper snapshot when `config.json` has `model_type` `whisper`, and it loads `DIR/model.bin` for the speech codec. `--language` and `--task` set the Whisper prompt and default to `en` and `transcribe`. A Whisper snapshot keeps the greedy stt defaults: temperature 0, top-k 0, top-p 1, and repetition penalty 1. `text` reads text and writes text, and keeps the chat transcript for the life of the process. `tts` reads text and writes WAV. `lines`, `cat`, `wav`, `raw`, and `play` convert between frames and ordinary stdin or stdout. `send` and `recv` copy frames over one TCP connection. `--from HOST PORT` listens and reads. `--to HOST PORT` connects and writes. A stage with both listens, connects downstream, then accepts. The walkthrough is [examples/pipe.md](examples/pipe.md).

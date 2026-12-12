@@ -2,6 +2,7 @@
 #include "llm/generate.hpp"
 #include "llm/speech.hpp"
 #include "llm/tokenizer.hpp"
+#include "llm/whisper.hpp"
 
 #include "nn/transformer.hpp"
 
@@ -115,8 +116,13 @@ void usage() {
       "text sampling defaults match chat: 128 tokens, temperature 0.8, top-k 40,\n"
       "top-p 0.9, repetition penalty 1, seed 1. stt and tts sample greedily.\n"
       "stt allows 128 new tokens. tts allows 256.\n"
+      "stt loads DIR/model.bin, or a Whisper snapshot when config.json says\n"
+      "whisper. --language and --task set that prompt. They default to en and\n"
+      "transcribe. A Whisper snapshot keeps the greedy stt defaults.\n"
       "\n"
       "  --model DIR\n"
+      "  --language CODE\n"
+      "  --task transcribe|translate\n"
       "  --max-new-tokens N\n"
       "  --temperature FLOAT\n"
       "  --top-k N\n"
@@ -481,6 +487,10 @@ struct ModelOpt {
   llm::ChatWrap wrap = llm::ChatWrap::Dialogue;
   std::optional<Endpoint> from;
   std::optional<Endpoint> to;
+  std::string language = "en";
+  std::string task = "transcribe";
+  bool saw_language = false;
+  bool saw_task = false;
 };
 
 void check_sample(const ModelOpt& opt) {
@@ -489,6 +499,13 @@ void check_sample(const ModelOpt& opt) {
   if (opt.top_k < 0) throw std::runtime_error("top_k");
   if (!(opt.top_p > 0.f && opt.top_p <= 1.f)) throw std::runtime_error("top_p");
   if (!(opt.repetition_penalty > 0.f)) throw std::runtime_error("repetition_penalty");
+}
+
+void check_whisper_sample(const ModelOpt& opt) {
+  if (opt.temperature != 0.f) throw std::runtime_error("temperature");
+  if (opt.top_k != 0) throw std::runtime_error("top_k");
+  if (opt.top_p != 1.f) throw std::runtime_error("top_p");
+  if (opt.repetition_penalty != 1.f) throw std::runtime_error("repetition_penalty");
 }
 
 void maybe_help(std::string_view flag) {
@@ -519,7 +536,13 @@ ModelOpt parse_model(int argc, char** argv, bool speech, int default_tokens) {
     else if (flag == "--top-p") opt.top_p = need_float(i, argc, argv);
     else if (flag == "--repeat-penalty") opt.repetition_penalty = need_float(i, argc, argv);
     else if (flag == "--seed") opt.seed = need_int(i, argc, argv);
-    else if (flag == "--from" || flag == "--to") take_io(i, argc, argv, flag, opt.from, opt.to);
+    else if (speech && flag == "--language") {
+      opt.language = need(i, argc, argv);
+      opt.saw_language = true;
+    } else if (speech && flag == "--task") {
+      opt.task = need(i, argc, argv);
+      opt.saw_task = true;
+    } else if (flag == "--from" || flag == "--to") take_io(i, argc, argv, flag, opt.from, opt.to);
     else if (!speech && flag == "--plain") {
       if (opt.wrap != llm::ChatWrap::Dialogue && opt.wrap != llm::ChatWrap::Plain) throw std::runtime_error("template");
       opt.wrap = llm::ChatWrap::Plain;
@@ -590,21 +613,39 @@ void report_frame(const std::exception& error) {
 
 int run_stt(int argc, char** argv) {
   const ModelOpt opt = parse_model(argc, argv, true, 128);
-  const std::filesystem::path path = model_file(opt.model);
   nn::Context ctx;
-  nn::Transformer::Loaded loaded = nn::Transformer::load(ctx, path, nn::LoadMode::Inference);
-  const nn::TransformerConfig& config = std::get<nn::TransformerConfig>(loaded.model.network().config());
-  if (!config.causal) throw std::runtime_error("causal");
-  if (config.vocab_size < llm::speech::kVocab) throw std::runtime_error("vocab");
-  const llm::speech::SpeechConfig cfg = speech_config(opt);
+  std::unique_ptr<llm::whisper::Model> whisper;
+  std::unique_ptr<nn::Transformer::Loaded> loaded;
+  llm::whisper::Config whisper_cfg;
+  llm::speech::SpeechConfig speech_cfg;
   std::mt19937 rng(static_cast<uint32_t>(opt.seed));
+  if (llm::whisper::is_whisper_directory(opt.model)) {
+    check_whisper_sample(opt);
+    whisper = llm::whisper::Model::load(ctx, opt.model);
+    whisper_cfg.language = opt.language;
+    whisper_cfg.task = opt.task;
+    whisper_cfg.max_new_tokens = opt.max_new_tokens;
+  } else {
+    if (opt.saw_language) throw std::runtime_error("language");
+    if (opt.saw_task) throw std::runtime_error("task");
+    loaded = std::make_unique<nn::Transformer::Loaded>(
+        nn::Transformer::load(ctx, model_file(opt.model), nn::LoadMode::Inference));
+    const nn::TransformerConfig& config = std::get<nn::TransformerConfig>(loaded->model.network().config());
+    if (!config.causal) throw std::runtime_error("causal");
+    if (config.vocab_size < llm::speech::kVocab) throw std::runtime_error("vocab");
+    speech_cfg = speech_config(opt);
+  }
+  auto hear = [&](const std::vector<unsigned char>& bytes) {
+    const llm::speech::Wave wave = llm::speech::read_wav(bytes);
+    if (whisper) return whisper->transcribe(wave, whisper_cfg);
+    return llm::speech::transcribe(ctx, loaded->model, wave, speech_cfg, rng);
+  };
   Ends ends = open_ends(opt.from, opt.to);
   Reader in(ends.in_fd);
   if (!opt.from && looks_like_riff(in)) {
     std::vector<unsigned char> bytes;
     in.read_rest(bytes);
-    const std::string text = llm::speech::transcribe(ctx, loaded.model, llm::speech::read_wav(bytes), cfg, rng);
-    write_text(ends.out_fd, text);
+    write_text(ends.out_fd, hear(bytes));
     return 0;
   }
   Frame frame;
@@ -612,7 +653,7 @@ int run_stt(int argc, char** argv) {
     if (frame.kind != kWavFrame) throw std::runtime_error("kind");
     std::string text;
     try {
-      text = llm::speech::transcribe(ctx, loaded.model, llm::speech::read_wav(frame.payload), cfg, rng);
+      text = hear(frame.payload);
     } catch (const std::exception& error) {
       report_frame(error);
       continue;
@@ -736,6 +777,8 @@ int run_text(int argc, char** argv) {
 
 int run_tts(int argc, char** argv) {
   const ModelOpt opt = parse_model(argc, argv, true, 256);
+  if (opt.saw_language) throw std::runtime_error("language");
+  if (opt.saw_task) throw std::runtime_error("task");
   const std::filesystem::path path = model_file(opt.model);
   nn::Context ctx;
   nn::Transformer::Loaded loaded = nn::Transformer::load(ctx, path, nn::LoadMode::Inference);

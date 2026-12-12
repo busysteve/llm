@@ -75,7 +75,7 @@ Errors print `hf: <reason>` on stderr and the process exits 1.
 | `read` or `write` | a path could not be opened |
 | `json` | `config.json` or a safetensors header is not the JSON this tool reads |
 
-Llama 3 RoPE scaling, Mistral, GPT-2, and BERT stop here. Their graphs are not in the checkpoint this tool writes yet. For Qwen2, the converter detects QKV bias tensors when `attention_bias` is absent. A complete set writes version 7. See [Share a Qwen GGUF on Hugging Face](gguf.md#share-a-qwen-gguf-on-hugging-face) to export the result.
+Llama 3 RoPE scaling, Mistral, GPT-2, and BERT stop here. Their graphs are not in the checkpoint this tool writes yet. For Qwen2, the converter detects QKV bias tensors when `attention_bias` is absent. A complete set writes version 7. See [Share a Qwen GGUF on Hugging Face](gguf.md#share-a-qwen-gguf-on-hugging-face) to export the result. A Whisper snapshot stays in the Hugging Face directory. `whisper` and `pipe stt` load it.
 
 ## Check the converter
 
