@@ -6,14 +6,16 @@
 #   ./build.sh amd      sibling ../nnROCm  (ROCm, architecture gfx1152 unless CMAKE_HIP_ARCHITECTURES is set)
 #   ./build.sh arc      sibling ../nnArc   (Intel Arc, SYCL via icpx, JIT SPIR-V)
 #   ./build.sh agx      sibling ../nnAGX   (Apple AGX, Metal; macOS only)
+#   ./build.sh cpu      sibling ../nnCPU   (Multithreaded CPU-only)
 # With no argument, NN_SOURCE is used when set. Otherwise OpenCL is chosen when
-# ../nnCL is present and nvcc is not, and CUDA is chosen otherwise.
+# ../nnCL is present and nvcc is not, CPU is chosen when ../nnCPU is present and
+# nvcc is not, and CUDA is chosen otherwise.
 set -eu
 
 cd "$(dirname "$0")"
 
 usage() {
-  echo "usage: ./build.sh [cuda|opencl|amd|arc|agx] [arch]" >&2
+  echo "usage: ./build.sh [cuda|opencl|amd|arc|agx|cpu] [arch]" >&2
   exit 1
 }
 
@@ -41,11 +43,16 @@ case "$backend" in
   agx|apple|nnagx|nnAGX)
     nn_source="$(CDPATH= cd ../nnAGX && pwd)"
     ;;
+  cpu|nncpu|nnCPU)
+    nn_source="$(CDPATH= cd ../nnCPU && pwd)"
+    ;;
   "")
     if [ -n "$nn_source" ]; then
       nn_source="$(CDPATH= cd "$nn_source" && pwd)"
     elif [ -f ../nnCL/src/kernels.cl ] && ! command -v nvcc >/dev/null 2>&1; then
       nn_source="$(CDPATH= cd ../nnCL && pwd)"
+    elif [ -f ../nnCPU/src/thread_pool.cpp ] && ! command -v nvcc >/dev/null 2>&1; then
+      nn_source="$(CDPATH= cd ../nnCPU && pwd)"
     else
       nn_source="$(CDPATH= cd ../nnCUDA && pwd)"
     fi
@@ -63,7 +70,8 @@ if [ -n "$cuda_arch" ]; then
       ;;
   esac
   if [ -f "$nn_source/src/kernels.cl" ] || [ -f "$nn_source/src/elementwise.hip" ] ||
-     [ -f "$nn_source/src/elementwise.cpp" ] || [ -f "$nn_source/src/kernels.metal" ]; then
+     [ -f "$nn_source/src/elementwise.cpp" ] || [ -f "$nn_source/src/kernels.metal" ] ||
+     [ -f "$nn_source/src/thread_pool.cpp" ]; then
     echo "llm: the architecture number is only for the CUDA backend" >&2
     exit 1
   fi
@@ -127,6 +135,9 @@ elif [ -f "$nn_source/src/elementwise.cpp" ]; then
     -DCMAKE_CXX_COMPILER="$arc_cxx"
 elif [ -f "$nn_source/src/kernels.metal" ]; then
   echo "llm backend: AGX ($nn_source)"
+  cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DNN_SOURCE="$nn_source"
+elif [ -f "$nn_source/src/thread_pool.cpp" ]; then
+  echo "llm backend: CPU ($nn_source)"
   cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DNN_SOURCE="$nn_source"
 else
   # C++ sources in nn include CUDA headers. The HPC SDK nvcc rejects GCC later than 15.

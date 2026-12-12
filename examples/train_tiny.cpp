@@ -91,9 +91,12 @@ bool loss_at(const std::string& log, int step, float& loss) {
         consumed > 0) {
       text += consumed;
     }
+    int epoch = 0;
     int got = 0;
     float value = 0.f;
-    if (std::sscanf(text, "step %d loss %f", &got, &value) == 2 && got == step) {
+    if ((std::sscanf(text, "epoch %d step %d loss %f", &epoch, &got, &value) == 3 ||
+         std::sscanf(text, "step %d loss %f", &got, &value) == 2) &&
+        got == step) {
       loss = value;
       found = true;
     }

@@ -11,6 +11,7 @@
 | `./build.sh amd` | `../nnROCm` | `src/elementwise.hip` |
 | `./build.sh arc` | `../nnArc` | `src/elementwise.cpp` |
 | `./build.sh agx` | `../nnAGX` | `src/kernels.metal` |
+| `./build.sh cpu` | `../nnCPU` | `src/thread_pool.cpp` |
 
 `add_subdirectory` builds that sibling as `nn_build` with `EXCLUDE_FROM_ALL`, so its tests stay out of this project's `all`. The code structure of `nn` is in that sibling's `docs/code-structure.md`.
 
