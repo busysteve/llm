@@ -397,7 +397,7 @@ The vocabulary is `speech::kVocab` (1285). Ids `0 .. 1023` are voice codes: `pit
 
 `transcribe` and `synthesize` require a causal model whose `vocab_size` is at least 1285. A bidirectional model throws `("causal")`. A smaller vocabulary throws `("vocab")`. Both call `model.eval()`, prefill the prompt, and sample with `sample_token`. `transcribe` masks every logit outside the text bytes and `EOS`. `synthesize` masks every logit outside the voice codes and `EOS`. `EOS` stops the loop and is not decoded. `SpeechConfig` defaults are `max_new_tokens` 64, `temperature` 0, `top_k` 0, `top_p` 1, and `repetition_penalty` 1. Temperature 0 is greedy. The penalty is applied to the prompt and the accepted ids; the default leaves a repeated voice code unchanged. The same checks as `GenerateConfig` throw `("max_new_tokens")`, `("temperature")`, `("top_k")`, `("top_p")`, and `("repetition_penalty")`. `prompt length + max_new_tokens` above `max_seq_len` throws `("max_seq_len")`. A logit row whose length is not the model vocabulary throws `("logits")`.
 
-`examples/voice.cpp` trains `speech::tiny` on an 80 ms pair for "hi" and another for "lo", then transcribes and speaks both. The walkthrough is [examples/voice.md](examples/voice.md).
+`examples/voice.cpp` trains `speech::tiny` on an 80 ms pair for "hi" and another for "lo", then transcribes and speaks both. The walkthrough is [examples/voice.md](examples/voice.md). `examples/speech.cpp` loads a saved speech checkpoint (`model.bin`) and synthesizes text from arguments or stdin lines to raw `s16le` PCM on stdout or to a WAV file (`--out` / `--wav`). The walkthrough is [examples/speech.md](examples/speech.md).
 
 ## Whisper
 

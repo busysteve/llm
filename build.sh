@@ -186,6 +186,7 @@ cmake --build build -j --target \
   gguf \
   hf \
   voice \
+  speech \
   pipe \
   whisper
 ./build/llm_tests

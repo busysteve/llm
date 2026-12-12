@@ -110,6 +110,9 @@ target_link_libraries(reinforce PRIVATE llm)
 add_executable(voice examples/voice.cpp)
 target_link_libraries(voice PRIVATE llm)
 
+add_executable(speech examples/speech.cpp)
+target_link_libraries(speech PRIVATE llm)
+
 add_executable(pipe examples/pipe.cpp)
 target_link_libraries(pipe PRIVATE llm)
 
@@ -133,11 +136,11 @@ endif()
 # nnROCm device code is linked by the HIP compiler. Host objects stay C++.
 # nnArc device code is linked with -fsycl. gguf does not link nn.
 if(NN_IS_ROCM)
-  set_target_properties(llm_tests train_tiny train_bench train_chat train_bert_chat train_data chat finetune reinforce voice pipe whisper
+  set_target_properties(llm_tests train_tiny train_bench train_chat train_bert_chat train_data chat finetune reinforce voice speech pipe whisper
     PROPERTIES LINKER_LANGUAGE HIP)
 endif()
 if(NN_IS_ARC)
-  foreach(llm_bin llm_tests train_tiny train_bench train_chat train_bert_chat train_data chat finetune reinforce voice pipe whisper)
+  foreach(llm_bin llm_tests train_tiny train_bench train_chat train_bert_chat train_data chat finetune reinforce voice speech pipe whisper)
     target_compile_options(${llm_bin} PRIVATE -fsycl)
     target_link_options(${llm_bin} PRIVATE -fsycl)
   endforeach()
