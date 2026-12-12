@@ -33,7 +33,14 @@ You can also pass the Hugging Face snapshot directory directly without convertin
 
 ## Audio
 
-The file is PCM16 mono or stereo, read by `speech::read_wav`. Samples are resampled to 16 kHz. Each window holds `160 * 2 * max_source_positions` samples (480000 for the official 1500-frame encoder) and is zero-padded before a 400-point FFT with hop 160. Decoding is greedy. The window transcripts are joined, and one leading space is removed. Encoder self-attention and decoder self-attention run on the device. Cross-attention scores for each new token run on the host, so a large snapshot spends most of a 30 second window there.
+When `FILE.wav` is omitted (or `-`), `whisper` reads raw signed 16-bit little-endian PCM (`s16le`) from stdin by default (16 kHz mono; override with `--rate N` and `--channels 1|2`). Passing `--raw FILE` reads a raw `s16le` file from disk. A WAV stream piped to stdin with no raw flags is also detected automatically.
+
+```bash
+arecord -f S16_LE -r 16000 -c 1 -t raw -d 4 | ./build/whisper --model whisper.model
+ffmpeg -i take.wav -f s16le -ac 1 -ar 16000 - 2>/dev/null | ./build/whisper --model whisper.model
+```
+
+When a file path is given without `--raw`, the file is PCM16 mono or stereo WAV, read by `speech::read_wav`. Samples are resampled to 16 kHz. Each window holds `160 * 2 * max_source_positions` samples (480000 for the official 1500-frame encoder) and is zero-padded before a 400-point FFT with hop 160. Decoding is greedy. The window transcripts are joined, and one leading space is removed. Encoder self-attention and decoder self-attention run on the device. Cross-attention scores for each new token run on the host, so a large snapshot spends most of a 30 second window there.
 
 `self-test` sets the context activation dtype to float32, then checks that 640 samples of silence transcribe as `hi`.
 
