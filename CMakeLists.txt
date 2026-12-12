@@ -68,11 +68,11 @@ set(THREADS_PREFER_PTHREAD_FLAG ON)
 find_package(Threads REQUIRED)
 find_package(ICU REQUIRED COMPONENTS uc)
 
-add_library(llm STATIC src/tokenizer.cpp src/bpe.cpp src/hf_tokenizer.cpp src/data.cpp src/presets.cpp src/train.cpp src/generate.cpp src/rl.cpp src/chatml.cpp)
+add_library(llm STATIC src/tokenizer.cpp src/bpe.cpp src/hf_tokenizer.cpp src/data.cpp src/presets.cpp src/train.cpp src/generate.cpp src/rl.cpp src/chatml.cpp src/speech.cpp)
 target_link_libraries(llm PUBLIC nn Threads::Threads PRIVATE ICU::uc)
 target_include_directories(llm PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 
-add_executable(llm_tests tests/test_bpe.cpp tests/test_hf_tokenizer.cpp tests/hf_probe.cpp tests/test_data.cpp tests/test_train.cpp tests/test_rl.cpp tests/test_chatml.cpp)
+add_executable(llm_tests tests/test_bpe.cpp tests/test_hf_tokenizer.cpp tests/hf_probe.cpp tests/test_data.cpp tests/test_train.cpp tests/test_rl.cpp tests/test_chatml.cpp tests/test_speech.cpp)
 target_link_libraries(llm_tests PRIVATE llm)
 target_compile_definitions(llm_tests PRIVATE LLM_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")
 if(NOT NN_IS_ARC AND NOT NN_IS_AGX)
@@ -107,17 +107,34 @@ target_link_libraries(finetune PRIVATE llm)
 add_executable(reinforce examples/reinforce.cpp)
 target_link_libraries(reinforce PRIVATE llm)
 
+add_executable(voice examples/voice.cpp)
+target_link_libraries(voice PRIVATE llm)
+
+add_executable(pipe examples/pipe.cpp)
+target_link_libraries(pipe PRIVATE llm)
+
 add_executable(gguf examples/gguf.cpp)
 add_executable(hf examples/hf.cpp)
+
+find_package(CURL)
+find_package(OpenSSL)
+if(CURL_FOUND AND OPENSSL_FOUND)
+  add_executable(openface examples/openface.cpp)
+  target_link_libraries(openface PRIVATE CURL::libcurl OpenSSL::Crypto)
+  target_compile_definitions(openface PRIVATE OPENFACE_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")
+  message(STATUS "openface: enabled")
+else()
+  message(STATUS "openface: skipped (libcurl and OpenSSL are required)")
+endif()
 
 # nnROCm device code is linked by the HIP compiler. Host objects stay C++.
 # nnArc device code is linked with -fsycl. gguf does not link nn.
 if(NN_IS_ROCM)
-  set_target_properties(llm_tests train_tiny train_bench train_chat train_bert_chat train_data chat finetune reinforce
+  set_target_properties(llm_tests train_tiny train_bench train_chat train_bert_chat train_data chat finetune reinforce voice pipe
     PROPERTIES LINKER_LANGUAGE HIP)
 endif()
 if(NN_IS_ARC)
-  foreach(llm_bin llm_tests train_tiny train_bench train_chat train_bert_chat train_data chat finetune reinforce)
+  foreach(llm_bin llm_tests train_tiny train_bench train_chat train_bert_chat train_data chat finetune reinforce voice pipe)
     target_compile_options(${llm_bin} PRIVATE -fsycl)
     target_link_options(${llm_bin} PRIVATE -fsycl)
   endforeach()

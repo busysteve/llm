@@ -279,6 +279,19 @@ cmake --build build -j --target hf
 
 This step accepts `model_type` `qwen3`, `qwen2`, and `llama` with no `rope_scaling` and no sliding window. Those are the blocks the checkpoint can already store: version 3 when the block is Qwen-style, version 1 for a square Llama 2 shape, and version 7 for a Qwen2 file with QKV bias. That file stores Q, K, and V bias and no other linear bias. Q and K biases are interleaved the same way as the weights. The V bias is copied as stored. `qwen3` and `llama` still reject attention bias. Safetensors F32, F16, and BF16 widen to float32. Q and K are interleaved per head. SwiGLU `gate_proj` and `up_proj` are packed into `fc1`. A tied token table is copied onto `lm_head`, and the checkpoint still records `tie_embeddings` as false. `tokenizer.json` or `tokenizer.model` must sit beside the weights. The converter copies those files and does not parse them. `chat` loads `tokenizer.json` when `tokenizer.bpe` is not in the output directory and keeps the Hugging Face ids. A directory that has only `tokenizer.model` is not a chat directory yet.
 
+## Pull an OpenFace snapshot
+
+`examples/openface.cpp` downloads one witnessed model from the OpenFace catalog and writes a Hugging Face snapshot. It does not link `llm` or a device backend. It needs libcurl and OpenSSL, and CMake skips the target when either is missing. It is not part of `llm_tests`. The walkthrough is [examples/openface.md](examples/openface.md).
+
+```bash
+cmake --build build -j --target openface
+./build/openface pull Qwen/Qwen3-0.6B qwen3-hf
+./build/openface self-test
+./build/hf import qwen3-hf qwen3-run --context 2048
+```
+
+`pull` reads `GET /api/v1/repos/model/org/name` from `openface.co`, then from `us.mirror.openface.co`, `nl.mirror.openface.co`, and `se.mirror.openface.co` if the first gateway does not return a manifest this tool accepts. The witness signature is Ed25519 over the SHA-256 of the manifest's canonical JSON. That JSON is Go's `encoding/json` form: struct field order, HTML escapes, `tier` forced to 0, and attestations omitted. An official gateway must verify against a pinned witness key. Each file is written only after its SHA-256 matches the manifest. `--include` keeps matching paths. A file already present with the right size and SHA-256 is left in place. `--allow-unverified` accepts a manifest with no trusted signature. BitTorrent is not used.
+
 Use `Tokenizer::load_directory` for a model directory with LPB1 or Hugging Face ByteLevel BPE. The HF tokenizer supports NFC normalization. `Generator` and `RlTrainer` validate the imported token IDs and skip unused vocabulary rows while sampling. With default stop settings, `Generator` uses the tokenizer's stop IDs. `GenerateConfig::encode_options` can override the tokenizer defaults for preformatted prompts. See the [pinned Qwen workflow](examples/hf.md#run-qwen-from-a-pinned-snapshot).
 
 ## Trainer
@@ -360,3 +373,34 @@ The prompt ids are copied into an `IndexTensor` of shape `(1, prompt_len)` on th
 A bidirectional model does not call `prefill` or `decode_step`. Each new token appends `pad_id`, uploads the whole sequence, synchronizes, and calls `forward`. Segment ids stay 0. The logits at the appended position are the row that is sampled. The pad id is then replaced by that sample. `pad_id` outside `[0, vocab)` throws `std::invalid_argument("mask_token")`. A `forward` result whose length is not `seq * vocab` throws `("logits")`.
 
 `sample_token` is the draw. `repetition_penalty` defaults to 1, which leaves the logits unchanged. A value above 1 is applied before temperature, including the greedy pick, once per distinct id in `seen`. `generate` passes the prompt ids and the ids already accepted. A positive logit is divided by the penalty. Any other logit is multiplied by it. Temperature `0` then picks the argmax, and an equal pair keeps the earlier index. Any other temperature divides the logits, keeps the top `top_k` when `top_k > 0` (`top_k == 0` skips top-k), softmaxes, then applies nucleus filtering on those probabilities when `top_p < 1` (`top_p == 1` skips nucleus), and draws with `rng`. `Generator::generate` calls `sample_token`. A sampled id stops the loop when it is in `stop_ids`. An empty `stop_ids` stops on `eos_id` when that id is non-negative. The stopping id is not appended and is not added to `seen`. Other ids are kept until `max_new_tokens`. `decode` is called on the new ids only. `RlTrainer` calls `sample_token` without a `seen` list, so its draws stay on the default penalty.
+
+## Speech
+
+Header: `llm/speech.hpp`
+
+```cpp
+llm::speech::Wave wave = llm::speech::read_wav("take.wav");
+std::string text = llm::speech::transcribe(ctx, model, wave, {}, rng);
+llm::speech::Wave spoken = llm::speech::synthesize(ctx, model, text, {}, rng);
+llm::speech::write_wav("out.wav", spoken);
+```
+
+The vocabulary is `speech::kVocab` (1285). Ids `0 .. 1023` are voice codes: `pitch * 16 + energy`. Pitch 0 is unvoiced. Pitches 1 through 63 are log-spaced from 60 Hz to 400 Hz. `pitch_hz` returns that center, and 0 for pitch 0. Ids `1024 .. 1279` are the 256 raw text bytes. `1280` is `LISTEN`, `1281` is `SPEAK`, `1282` is `TEXT`, `1283` is `VOICE`, and `1284` is `EOS`.
+
+`read_wav` accepts PCM16 mono or stereo, from a path or from the file bytes. Stereo is averaged. `wav_bytes` returns the PCM16 mono file `write_wav` stores, at the wave's sample rate. A bad header throws `std::invalid_argument("wav")`. A missing file or a failed write throws `std::runtime_error("wav")`. `sample_rate <= 0` throws `("sample_rate")`. A non-finite sample throws `("wave")`.
+
+`encode_voice` resamples to 16 kHz and emits one code per 160 samples (10 ms). A tail shorter than one hop is dropped. Pitch uses a cumulative-mean normalized difference over a 20 ms window. A frame whose window hangs off the clip copies the nearest frame measured in full. A silent hop stays code 0. `decode_voice` writes 16 kHz mono. A voiced frame is a sine at an integer period of that pitch bin, scaled to the bin's RMS. An unvoiced frame with energy is deterministic noise at that RMS. A code outside `0 .. 1023` throws `("code")`. `make_code` throws `("pitch")` or `("energy")` when a bin is out of range.
+
+`listen_prompt` is `LISTEN`, the voice codes, `TEXT`. `speak_prompt` is `SPEAK`, one id per text byte, `VOICE`. `listen_document` appends the text bytes and `EOS`. `speak_document` appends the voice codes and `EOS`. Pass `eos_id = speech::kEos` to `TextDataset` so each window stays inside one document. `Trainer::fit` is unchanged.
+
+`speech::tiny` is 2 layers, `d_model` 64, 4 heads, `d_ff` 128, context 1024, vocabulary 1285, learned positions, and SwiGLU. Context 1024 holds about ten seconds of frames plus the prompt. A wider speech model is that config with more layers or a larger `d_model`.
+
+`transcribe` and `synthesize` require a causal model whose `vocab_size` is at least 1285. A bidirectional model throws `("causal")`. A smaller vocabulary throws `("vocab")`. Both call `model.eval()`, prefill the prompt, and sample with `sample_token`. `transcribe` masks every logit outside the text bytes and `EOS`. `synthesize` masks every logit outside the voice codes and `EOS`. `EOS` stops the loop and is not decoded. `SpeechConfig` defaults are `max_new_tokens` 64, `temperature` 0, `top_k` 0, `top_p` 1, and `repetition_penalty` 1. Temperature 0 is greedy. The penalty is applied to the prompt and the accepted ids; the default leaves a repeated voice code unchanged. The same checks as `GenerateConfig` throw `("max_new_tokens")`, `("temperature")`, `("top_k")`, `("top_p")`, and `("repetition_penalty")`. `prompt length + max_new_tokens` above `max_seq_len` throws `("max_seq_len")`. A logit row whose length is not the model vocabulary throws `("logits")`.
+
+`examples/voice.cpp` trains `speech::tiny` on an 80 ms pair for "hi" and another for "lo", then transcribes and speaks both. The walkthrough is [examples/voice.md](examples/voice.md).
+
+## Pipe
+
+`examples/pipe.cpp` is the stdin and stdout pipeline. Stages exchange frames. A frame is little-endian: four bytes `LMP1`, one kind byte (`1` text, `2` WAV), three zero bytes, a `uint32` payload length, then the payload. The payload is at most 64 MiB. A text payload is UTF-8. A WAV payload is a PCM16 file.
+
+`stt` reads WAV frames and writes text. `text` reads text and writes text, and keeps the chat transcript for the life of the process. `tts` reads text and writes WAV. `lines`, `cat`, `wav`, `raw`, and `play` convert between frames and ordinary stdin or stdout. `send` and `recv` copy frames over one TCP connection. `--from HOST PORT` listens and reads. `--to HOST PORT` connects and writes. A stage with both listens, connects downstream, then accepts. The walkthrough is [examples/pipe.md](examples/pipe.md).

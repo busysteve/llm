@@ -16,6 +16,7 @@ void run_rl_tests();
 void run_hf_tokenizer_tests();
 int run_hf_probe(int argc, char** argv);
 void run_chatml_tests();
+void run_speech_tests();
 
 namespace {
 
@@ -290,6 +291,7 @@ int main(int argc, char** argv) {
   run_rl_tests();
   run_hf_tokenizer_tests();
   run_chatml_tests();
+  run_speech_tests();
   std::printf("ok\n");
   return 0;
 }

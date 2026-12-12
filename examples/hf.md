@@ -30,7 +30,7 @@ A float32 checkpoint of a 7B model is about 28 GB plus the KV cache. The convert
 
 ## Run Qwen from a pinned snapshot
 
-Run these commands from the `llm` directory. `--context` sets the imported checkpoint's context limit. The C++ converter and runtime use the local files.
+Run these commands from the `llm` directory. `--context` sets the imported checkpoint's context limit. The C++ converter and runtime use the local files. [`openface pull`](openface.md) writes the same snapshot from the OpenFace catalog.
 
 ```bash
 hf download Qwen/Qwen3-0.6B --revision c1899de289a04d12100db370d81485cdf75e47ca --local-dir qwen3-hf

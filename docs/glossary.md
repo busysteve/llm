@@ -7,6 +7,8 @@ Terms, acronyms, and processes for the models in this repository, the neural net
 - Text becomes ids in [pretokenization](#pretokenization), [BPE](#bpe), [encode](#encode), and [decode (tokenizer)](#decode-tokenizer).
 - A supervised run is a [training step](#training-step): [forward](#forward), [cross-entropy](#cross-entropy), [backpropagation](#backpropagation), [gradient clipping](#gradient-clipping), and an [AdamW](#adamw) update. [Masked language modeling](#masked-language-modeling) replaces the labels first. [Validation](#validation) and [early stopping](#early-stopping) watch a held-out loss.
 - A causal model continues text by [prefill](#prefill), [decode_step](#decode_step), and [sampling](#sampling).
+- A speech run encodes a wave as [voice codes](#voice-code) or text as bytes, continues a causal model, and turns new codes back into a wave.
+- A pipe run passes text frames and WAV frames between speech stages and a chat stage on a stream or one TCP connection.
 - A reward run is a [reinforcement-learning step](#reinforcement-learning-step).
 - Weights leave the process through a [checkpoint](#checkpoint) or a [GGUF](#gguf) file.
 
@@ -424,6 +426,10 @@ Intel's compiler stack for [Arc](#arc). `./build.sh arc` needs `icpx` from oneAP
 
 The portable GPU API used by `nnCL`. `./build.sh opencl` selects that sibling. The vendor filter is fixed at configure time (`auto`, `radeon`, `intel`, `apple`, or `nvidia`). A device is kept when its max work-group size is at least 256. Do not set `RUSTICL_ENABLE`.
 
+### OpenFace
+
+The model archive at `openface.co`. `examples/openface.cpp` reads a witnessed manifest, checks the Ed25519 signature, and downloads the snapshot over HTTPS. `hf import` reads that directory. The tool does not use BitTorrent. It is skipped when libcurl or OpenSSL is missing.
+
 ### Optimizer
 
 The algorithm that applies [gradients](#gradient) to [parameters](#parameter). Training and reinforcement learning use [AdamW](#adamw). `opt.step` reads the current [learning rate](#learning-rate) and the accumulated gradients.
@@ -449,6 +455,10 @@ The exponential of the mean [cross-entropy](#cross-entropy). Validation prints b
 ### Piece
 
 One run of a single byte class, produced before any [merge](#merge). Word bytes are ASCII letters, ASCII digits, and bytes at or above 128. Whitespace is space, tab, and the newline family. Everything else, including punctuation, is its own class. Merges do not cross a piece, and they do not cross from one training string into the next.
+
+### Pipe
+
+A chain of processes that pass frames on stdin and stdout, or on one TCP connection. A text frame is UTF-8. A WAV frame is a PCM16 file. `stt` writes text from a wave, `text` continues a chat transcript, and `tts` writes a wave from that text. `send` and `recv` carry the frames between machines.
 
 ### Pipeline parallelism
 
@@ -564,6 +574,10 @@ The ordered tokens of one example. `seq_len` is the training window. The dataset
 
 The map from [logits](#logits) to probabilities that are positive and sum to 1. Subtracting the row maximum before the exponential keeps the math finite. [Attention](#attention) softmaxes scores. The [LM head](#lm-head) softmaxes token logits. Sampling and the losses use that map.
 
+### Speech
+
+Text-to-voice and voice-to-text on one causal [transformer](#transformer). The vocabulary is 1285: 1024 [voice codes](#voice-code), 256 raw text bytes, and `LISTEN`, `SPEAK`, `TEXT`, `VOICE`, and `EOS`. `transcribe` reads a wave and samples text. `synthesize` reads text and samples voice codes, then `decode_voice` writes the wave. `speech::tiny` is the small preset: 2 layers, width 64, context 1024. `Trainer::fit` trains the documents. The checkpoint is an ordinary causal transformer.
+
 ### SPIR-V
 
 The binary form of a GPU kernel used by [SYCL](#sycl). The [Arc](#arc) backend JITs it, so the CMake build has no per-chip architecture list.
@@ -648,7 +662,11 @@ The vector [attention](#attention) mixes. Each position contributes its value, m
 
 ### Vocab
 
-The set of ids. Size is `256 + n_merges + 3`, so the minimum is 259: the 256 bytes plus [pad](#pad), [bos](#bos), and [eos](#eos). The model `vocab_size` and the tokenizer vocab are the same number. The embedding has that many rows, and the [LM head](#lm-head) has that many outputs.
+The set of ids. For a text tokenizer the size is `256 + n_merges + 3`, so the minimum is 259: the 256 bytes plus [pad](#pad), [bos](#bos), and [eos](#eos). The model `vocab_size` and the tokenizer vocab are the same number. The embedding has that many rows, and the [LM head](#lm-head) has that many outputs. The [speech](#speech) vocabulary is 1285.
+
+### Voice code
+
+One 10 ms frame of mono audio at 16 kHz. The id is `pitch * 16 + energy`. Pitch 0 is unvoiced. Pitches 1 through 63 are log-spaced from 60 Hz to 400 Hz. Energy is one of 16 log RMS bins, and bin 0 is silence. `encode_voice` analyzes a wave. `decode_voice` writes a sine for a voiced bin and deterministic noise for an unvoiced bin with energy. A frame whose analysis window hangs off the clip copies the nearest fully measured frame.
 
 ## W
 
