@@ -15,11 +15,18 @@ For the CUDA backend, the architecture defaults to `86`. Pass the GPU you have a
 
 ## Snapshot
 
-`--model` is the snapshot directory. It holds `config.json` with `model_type` `whisper`, `tokenizer.json`, and `model.safetensors` or `model.safetensors.index.json`. F32, F16, and BF16 weights are loaded from those files. The directory stays as Hugging Face wrote it. `hf import` leaves it there, and `whisper` reads it in place. `pipe stt --model` on the same directory transcribes WAV frames with this loader.
+`--model` is either a directory converted by `hf import` (`config.json`, `tokenizer.json`, and `model.bin` in `WSP1` format) or a Hugging Face Whisper snapshot directory (`config.json` with `model_type` `whisper`, `tokenizer.json`, and `model.safetensors` or `model.safetensors.index.json`). F32, F16, and BF16 weights widen to float32. `pipe stt --model` on the same directory transcribes WAV frames with this loader.
 
 ```bash
-./build/whisper --model whisper-tiny take.wav --language en --task transcribe
-./build/pipe stt --model whisper-tiny < take.wav
+./build/hf import openai-whisper-v3-turbo whisper.model
+./build/whisper --model whisper.model take.wav --language en --task transcribe
+./build/pipe stt --model whisper.model < take.wav
+```
+
+You can also pass the Hugging Face snapshot directory directly without converting first:
+
+```bash
+./build/whisper --model openai-whisper-v3-turbo take.wav --language en --task transcribe
 ```
 
 `--language` defaults to `en`. `auto` picks a language token after `<|startoftranscript|>`. `--task` is `transcribe` or `translate`. `--max-new-tokens` defaults to 0, which uses the remaining decoder positions. A positive value is also limited by that table.

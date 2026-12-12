@@ -18,6 +18,8 @@
 namespace {
 
 constexpr uint32_t kCheckpointMagic = 0x314E4E43u;
+constexpr uint32_t kWhisperMagic = 0x31505357u;
+constexpr uint32_t kWhisperVersion = 1u;
 constexpr uint64_t kMaxHeader = 64ull << 20;
 
 using llm_example::Json;
@@ -155,7 +157,7 @@ int64_t shape_product(const std::vector<int64_t>& shape) {
 
 class Bundle {
  public:
-  explicit Bundle(const std::filesystem::path& dir) {
+  explicit Bundle(const std::filesystem::path& dir, bool allow_rank3 = false) : allow_rank3_(allow_rank3) {
     const auto index_path = dir / "model.safetensors.index.json";
     if (std::filesystem::is_regular_file(index_path)) {
       const Json index = parse_json(read_text(index_path));
@@ -192,6 +194,22 @@ class Bundle {
 
   bool contains(const std::string& name) const { return tensors_.find(name) != tensors_.end(); }
 
+  bool contains_whisper(const std::string& name) const {
+    return contains(name) || contains("model." + name);
+  }
+
+  std::vector<float> take_whisper(const std::string& name, const std::vector<int64_t>& want) {
+    auto it = tensors_.find(name);
+    if (it == tensors_.end()) it = tensors_.find("model." + name);
+    if (it == tensors_.end() || it->second.used || it->second.tensor.shape != want) throw std::runtime_error("tensor");
+    it->second.used = true;
+    std::vector<float> out = read_tensor(it->second.tensor);
+    for (float value : out) {
+      if (!std::isfinite(value)) throw std::runtime_error("tensor");
+    }
+    return out;
+  }
+
   void reject_bias(bool allow_qkv) const {
     for (const auto& entry : tensors_) {
       const std::string& name = entry.first;
@@ -216,6 +234,7 @@ class Bundle {
 
   std::map<std::string, Stored> tensors_;
   std::vector<int> fds_;
+  bool allow_rank3_ = false;
 
   void load_shard(const std::filesystem::path& path) {
     const int fd = ::open(path.c_str(), O_RDONLY);
@@ -249,7 +268,10 @@ class Bundle {
         const int dim_i = as_i32(dim, "tensor", 1);
         tensor.shape.push_back(dim_i);
       }
-      if (tensor.shape.size() != 1 && tensor.shape.size() != 2) throw std::runtime_error("tensor");
+      if (tensor.shape.size() != 1 && tensor.shape.size() != 2 &&
+          !(allow_rank3_ && tensor.shape.size() == 3)) {
+        throw std::runtime_error("tensor");
+      }
       const double begin = offsets.a[0].kind == Json::Kind::Number ? offsets.a[0].n : -1;
       const double end = offsets.a[1].kind == Json::Kind::Number ? offsets.a[1].n : -1;
       if (std::floor(begin) != begin || std::floor(end) != end || begin < 0 || end < begin) {
@@ -557,10 +579,189 @@ void copy_beside(const std::filesystem::path& from, const std::filesystem::path&
   if (error) throw std::runtime_error("write");
 }
 
+void check_whisper_prep_int(const Json& obj, const char* key, int want) {
+  const Json* value = obj.find(key);
+  if (!value || value->kind == Json::Kind::Null) return;
+  if (as_i32(*value, "config", 1) != want) throw std::runtime_error("config");
+}
+
+void import_whisper(const std::filesystem::path& model_dir, const std::filesystem::path& out_dir,
+                    const Json& cfg, std::optional<int> context) {
+  if (context) throw std::runtime_error("context");
+  const Json* act = cfg.find("activation_function");
+  if (act && act->kind != Json::Kind::Null) {
+    if (act->kind != Json::Kind::String || act->s != "gelu") throw std::runtime_error("activation");
+  }
+  const int width = as_i32(need_key(cfg, "d_model"), "config", 1);
+  const int enc_layers = as_i32(need_key(cfg, "encoder_layers"), "config", 1);
+  const int dec_layers = as_i32(need_key(cfg, "decoder_layers"), "config", 1);
+  const int enc_heads = as_i32(need_key(cfg, "encoder_attention_heads"), "config", 1);
+  const int dec_heads = as_i32(need_key(cfg, "decoder_attention_heads"), "config", 1);
+  const int enc_ff = as_i32(need_key(cfg, "encoder_ffn_dim"), "config", 1);
+  const int dec_ff = as_i32(need_key(cfg, "decoder_ffn_dim"), "config", 1);
+  const int n_mels = as_i32(need_key(cfg, "num_mel_bins"), "config", 1);
+  const int max_source = as_i32(need_key(cfg, "max_source_positions"), "config", 1);
+  const int max_target = as_i32(need_key(cfg, "max_target_positions"), "config", 1);
+  const int vocab = as_i32(need_key(cfg, "vocab_size"), "config", 1);
+  if (n_mels > 512 || width % enc_heads != 0 || width % dec_heads != 0) throw std::runtime_error("architecture");
+  if (enc_layers > 100000 || dec_layers > 100000 || max_source > 2147483647 / 320) {
+    throw std::runtime_error("config");
+  }
+  float eps = 1e-5f;
+  if (const Json* v = cfg.find("layer_norm_eps"); v && v->kind != Json::Kind::Null) {
+    eps = as_f32(*v, "config");
+    if (!(eps > 0.f) || !std::isfinite(eps)) throw std::runtime_error("config");
+  }
+  bool scale = false;
+  if (const Json* v = cfg.find("scale_embedding"); v && v->kind != Json::Kind::Null) {
+    if (v->kind != Json::Kind::Bool) throw std::runtime_error("config");
+    scale = v->b;
+  }
+  if (std::filesystem::is_regular_file(model_dir / "preprocessor_config.json")) {
+    const Json prep = parse_json(read_text(model_dir / "preprocessor_config.json"));
+    if (prep.kind != Json::Kind::Object) throw std::runtime_error("json");
+    check_whisper_prep_int(prep, "n_fft", 400);
+    check_whisper_prep_int(prep, "hop_length", 160);
+    check_whisper_prep_int(prep, "sampling_rate", 16000);
+    check_whisper_prep_int(prep, "feature_size", n_mels);
+    const int window = 320 * max_source;
+    check_whisper_prep_int(prep, "n_samples", window);
+    if (const Json* chunk = prep.find("chunk_length"); chunk && chunk->kind != Json::Kind::Null) {
+      const int seconds = as_i32(*chunk, "config", 1);
+      if (seconds > 2147483647 / 16000 || seconds * 16000 != window) throw std::runtime_error("config");
+    }
+  }
+  if (!std::filesystem::is_regular_file(model_dir / "tokenizer.json")) throw std::runtime_error("tokenizer");
+
+  Bundle bundle(model_dir, /*allow_rank3=*/true);
+
+  struct Slot {
+    std::string name;
+    std::vector<int> shape;
+  };
+  std::vector<Slot> slots;
+  auto add = [&](std::string name, std::vector<int> shape) {
+    slots.push_back(Slot{std::move(name), std::move(shape)});
+  };
+  auto add_opt = [&](std::string name, std::vector<int> shape) {
+    if (bundle.contains_whisper(name)) add(std::move(name), std::move(shape));
+  };
+
+  add("encoder.conv1.weight", {width, n_mels, 3});
+  add("encoder.conv1.bias", {width});
+  add("encoder.conv2.weight", {width, width, 3});
+  add("encoder.conv2.bias", {width});
+  add("encoder.embed_positions.weight", {max_source, width});
+  for (int layer = 0; layer < enc_layers; ++layer) {
+    const std::string p = "encoder.layers." + std::to_string(layer);
+    add(p + ".self_attn.q_proj.weight", {width, width});
+    add(p + ".self_attn.q_proj.bias", {width});
+    add(p + ".self_attn.k_proj.weight", {width, width});
+    add_opt(p + ".self_attn.k_proj.bias", {width});
+    add(p + ".self_attn.v_proj.weight", {width, width});
+    add(p + ".self_attn.v_proj.bias", {width});
+    add(p + ".self_attn.out_proj.weight", {width, width});
+    add(p + ".self_attn.out_proj.bias", {width});
+    add(p + ".self_attn_layer_norm.weight", {width});
+    add(p + ".self_attn_layer_norm.bias", {width});
+    add(p + ".fc1.weight", {enc_ff, width});
+    add(p + ".fc1.bias", {enc_ff});
+    add(p + ".fc2.weight", {width, enc_ff});
+    add(p + ".fc2.bias", {width});
+    add(p + ".final_layer_norm.weight", {width});
+    add(p + ".final_layer_norm.bias", {width});
+  }
+  add("encoder.layer_norm.weight", {width});
+  add("encoder.layer_norm.bias", {width});
+  add("decoder.embed_tokens.weight", {vocab, width});
+  add("decoder.embed_positions.weight", {max_target, width});
+  for (int layer = 0; layer < dec_layers; ++layer) {
+    const std::string p = "decoder.layers." + std::to_string(layer);
+    add(p + ".self_attn.q_proj.weight", {width, width});
+    add(p + ".self_attn.q_proj.bias", {width});
+    add(p + ".self_attn.k_proj.weight", {width, width});
+    add_opt(p + ".self_attn.k_proj.bias", {width});
+    add(p + ".self_attn.v_proj.weight", {width, width});
+    add(p + ".self_attn.v_proj.bias", {width});
+    add(p + ".self_attn.out_proj.weight", {width, width});
+    add(p + ".self_attn.out_proj.bias", {width});
+    add(p + ".self_attn_layer_norm.weight", {width});
+    add(p + ".self_attn_layer_norm.bias", {width});
+    add(p + ".encoder_attn.q_proj.weight", {width, width});
+    add(p + ".encoder_attn.q_proj.bias", {width});
+    add(p + ".encoder_attn.k_proj.weight", {width, width});
+    add_opt(p + ".encoder_attn.k_proj.bias", {width});
+    add(p + ".encoder_attn.v_proj.weight", {width, width});
+    add(p + ".encoder_attn.v_proj.bias", {width});
+    add(p + ".encoder_attn.out_proj.weight", {width, width});
+    add(p + ".encoder_attn.out_proj.bias", {width});
+    add(p + ".encoder_attn_layer_norm.weight", {width});
+    add(p + ".encoder_attn_layer_norm.bias", {width});
+    add(p + ".fc1.weight", {dec_ff, width});
+    add(p + ".fc1.bias", {dec_ff});
+    add(p + ".fc2.weight", {width, dec_ff});
+    add(p + ".fc2.bias", {width});
+    add(p + ".final_layer_norm.weight", {width});
+    add(p + ".final_layer_norm.bias", {width});
+  }
+  add("decoder.layer_norm.weight", {width});
+  add("decoder.layer_norm.bias", {width});
+  const bool has_proj_out = bundle.contains_whisper("proj_out.weight");
+  if (has_proj_out) add("proj_out.weight", {vocab, width});
+
+  std::error_code mkdir_error;
+  std::filesystem::create_directories(out_dir, mkdir_error);
+  if (mkdir_error) throw std::runtime_error("write");
+
+  OutFile out(out_dir / "model.bin");
+  out.u32(kWhisperMagic);
+  out.u32(kWhisperVersion);
+  out.i32(width);
+  out.i32(enc_layers);
+  out.i32(dec_layers);
+  out.i32(enc_heads);
+  out.i32(dec_heads);
+  out.i32(enc_ff);
+  out.i32(dec_ff);
+  out.i32(n_mels);
+  out.i32(max_source);
+  out.i32(max_target);
+  out.i32(vocab);
+  out.f32(eps);
+  const uint32_t flags = (scale ? 1u : 0u) | (has_proj_out ? 2u : 0u);
+  out.u32(flags);
+  out.u32(static_cast<uint32_t>(slots.size()));
+
+  for (const Slot& slot : slots) {
+    std::vector<int64_t> shape64(slot.shape.begin(), slot.shape.end());
+    const std::vector<float> values = bundle.take_whisper(slot.name, shape64);
+    out.u32(static_cast<uint32_t>(slot.name.size()));
+    out.raw(reinterpret_cast<const uint8_t*>(slot.name.data()), slot.name.size());
+    out.u32(static_cast<uint32_t>(slot.shape.size()));
+    for (int dim : slot.shape) out.i32(dim);
+    out.u32(0u);  // F32
+    out.f32s(values);
+  }
+  bundle.finish();
+  out.commit();
+
+  for (const char* name : {"config.json", "preprocessor_config.json", "generation_config.json", "tokenizer.json",
+                           "tokenizer_config.json", "special_tokens_map.json", "normalizer.json", "vocab.json",
+                           "merges.txt", "added_tokens.json"}) {
+    copy_beside(model_dir / name, out_dir / name);
+  }
+  std::printf("hf: wrote %s (whisper v%u)\n", (out_dir / "model.bin").string().c_str(), kWhisperVersion);
+}
+
 void import_snapshot(const std::filesystem::path& model_dir, const std::filesystem::path& out_dir,
                      std::optional<int> context) {
   const Json cfg = parse_json(read_text(model_dir / "config.json"));
   if (cfg.kind != Json::Kind::Object) throw std::runtime_error("json");
+  const Json& model_type = need_key(cfg, "model_type");
+  if (model_type.kind == Json::Kind::String && model_type.s == "whisper") {
+    import_whisper(model_dir, out_dir, cfg, context);
+    return;
+  }
   ModelConfig config = read_config(cfg, context);
   const bool has_tokenizer = (config.qwen3 || config.qwen2)
                                  ? std::filesystem::is_regular_file(model_dir / "tokenizer.json")
@@ -915,6 +1116,23 @@ std::vector<uint8_t> bf16_bytes(const std::vector<float>& values) {
   return out;
 }
 
+std::vector<uint8_t> f16_bytes(const std::vector<float>& values) {
+  std::vector<uint8_t> out(values.size() * 2);
+  for (size_t i = 0; i < values.size(); ++i) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &values[i], 4);
+    const uint16_t sign = static_cast<uint16_t>((bits >> 16) & 0x8000u);
+    const int exp = static_cast<int>((bits >> 23) & 0xffu) - 127 + 15;
+    const uint32_t mant = bits & 0x7fffffu;
+    uint16_t half = sign;
+    if (exp > 0 && exp < 31) {
+      half = static_cast<uint16_t>(sign | (static_cast<uint16_t>(exp) << 10) | static_cast<uint16_t>(mant >> 13));
+    }
+    std::memcpy(out.data() + i * 2, &half, 2);
+  }
+  return out;
+}
+
 struct RawTensor {
   std::string name;
   std::string dtype;
@@ -1192,6 +1410,102 @@ int self_test() {
              qwen2_loaded.tensors.count("lm_head.bias") == 0,
          "self-test qwen2 other bias");
 
+  const std::filesystem::path whisper_dir = root / "whisper";
+  std::filesystem::create_directories(whisper_dir);
+  write_text(whisper_dir / "config.json",
+             "{"
+             "\"model_type\":\"whisper\",\"activation_function\":\"gelu\",\"d_model\":4,"
+             "\"encoder_layers\":1,\"decoder_layers\":1,\"encoder_attention_heads\":2,"
+             "\"decoder_attention_heads\":2,\"encoder_ffn_dim\":8,\"decoder_ffn_dim\":8,"
+             "\"num_mel_bins\":4,\"max_source_positions\":2,\"max_target_positions\":8,"
+             "\"vocab_size\":8,\"scale_embedding\":false"
+             "}");
+  write_text(whisper_dir / "preprocessor_config.json",
+             "{\"feature_size\":4,\"sampling_rate\":16000,\"hop_length\":160,\"n_fft\":400,\"n_samples\":640}");
+  write_text(whisper_dir / "tokenizer.json", "{}");
+  write_text(whisper_dir / "generation_config.json", "{\"suppress_tokens\":[1],\"begin_suppress_tokens\":[0]}");
+  {
+    std::vector<RawTensor> wt;
+    auto push_f16 = [&](std::string name, std::vector<int64_t> shape, float value) {
+      int64_t n = 1;
+      for (int64_t d : shape) n *= d;
+      wt.push_back(RawTensor{std::move(name), "F16", std::move(shape), f16_bytes(std::vector<float>(static_cast<size_t>(n), value))});
+    };
+    push_f16("model.encoder.conv1.weight", {4, 4, 3}, 0.5f);
+    push_f16("model.encoder.conv1.bias", {4}, 0.f);
+    push_f16("model.encoder.conv2.weight", {4, 4, 3}, 0.25f);
+    push_f16("model.encoder.conv2.bias", {4}, 0.f);
+    push_f16("model.encoder.embed_positions.weight", {2, 4}, 0.f);
+    for (const char* p : {"q_proj", "k_proj", "v_proj", "out_proj"}) {
+      push_f16(std::string("model.encoder.layers.0.self_attn.") + p + ".weight", {4, 4}, 0.f);
+      if (std::strcmp(p, "k_proj") != 0) {
+        push_f16(std::string("model.encoder.layers.0.self_attn.") + p + ".bias", {4}, 0.f);
+      }
+    }
+    push_f16("model.encoder.layers.0.self_attn_layer_norm.weight", {4}, 1.f);
+    push_f16("model.encoder.layers.0.self_attn_layer_norm.bias", {4}, 0.f);
+    push_f16("model.encoder.layers.0.fc1.weight", {8, 4}, 0.f);
+    push_f16("model.encoder.layers.0.fc1.bias", {8}, 0.f);
+    push_f16("model.encoder.layers.0.fc2.weight", {4, 8}, 0.f);
+    push_f16("model.encoder.layers.0.fc2.bias", {4}, 0.f);
+    push_f16("model.encoder.layers.0.final_layer_norm.weight", {4}, 1.f);
+    push_f16("model.encoder.layers.0.final_layer_norm.bias", {4}, 0.f);
+    push_f16("model.encoder.layer_norm.weight", {4}, 1.f);
+    push_f16("model.encoder.layer_norm.bias", {4}, 0.f);
+    push_f16("model.decoder.embed_tokens.weight", {8, 4}, 1.f);
+    push_f16("model.decoder.embed_positions.weight", {8, 4}, 0.f);
+    for (const char* p : {"q_proj", "k_proj", "v_proj", "out_proj"}) {
+      push_f16(std::string("model.decoder.layers.0.self_attn.") + p + ".weight", {4, 4}, 0.f);
+      if (std::strcmp(p, "k_proj") != 0) {
+        push_f16(std::string("model.decoder.layers.0.self_attn.") + p + ".bias", {4}, 0.f);
+      }
+      push_f16(std::string("model.decoder.layers.0.encoder_attn.") + p + ".weight", {4, 4}, 0.f);
+      if (std::strcmp(p, "k_proj") != 0) {
+        push_f16(std::string("model.decoder.layers.0.encoder_attn.") + p + ".bias", {4}, 0.f);
+      }
+    }
+    push_f16("model.decoder.layers.0.self_attn_layer_norm.weight", {4}, 1.f);
+    push_f16("model.decoder.layers.0.self_attn_layer_norm.bias", {4}, 0.f);
+    push_f16("model.decoder.layers.0.encoder_attn_layer_norm.weight", {4}, 1.f);
+    push_f16("model.decoder.layers.0.encoder_attn_layer_norm.bias", {4}, 0.f);
+    push_f16("model.decoder.layers.0.fc1.weight", {8, 4}, 0.f);
+    push_f16("model.decoder.layers.0.fc1.bias", {8}, 0.f);
+    push_f16("model.decoder.layers.0.fc2.weight", {4, 8}, 0.f);
+    push_f16("model.decoder.layers.0.fc2.bias", {4}, 0.f);
+    push_f16("model.decoder.layers.0.final_layer_norm.weight", {4}, 1.f);
+    push_f16("model.decoder.layers.0.final_layer_norm.bias", {4}, 0.f);
+    push_f16("model.decoder.layer_norm.weight", {4}, 1.f);
+    push_f16("model.decoder.layer_norm.bias", {4}, 0.f);
+    write_safetensors(whisper_dir / "model.safetensors", wt);
+  }
+  const std::filesystem::path whisper_out = root / "whisper-out";
+  import_snapshot(whisper_dir, whisper_out, std::nullopt);
+  expect(std::filesystem::is_regular_file(whisper_out / "model.bin"), "self-test whisper bin");
+  expect(std::filesystem::is_regular_file(whisper_out / "config.json"), "self-test whisper config");
+  expect(std::filesystem::is_regular_file(whisper_out / "tokenizer.json"), "self-test whisper tokenizer");
+  expect(std::filesystem::is_regular_file(whisper_out / "generation_config.json"), "self-test whisper gen");
+  {
+    const std::string raw_bin = read_text(whisper_out / "model.bin");
+    MemReader r(std::vector<uint8_t>(raw_bin.begin(), raw_bin.end()));
+    expect(r.u32() == kWhisperMagic && r.u32() == kWhisperVersion, "self-test whisper magic");
+    expect(r.i32() == 4 && r.i32() == 1 && r.i32() == 1, "self-test whisper dims");
+    expect(r.i32() == 2 && r.i32() == 2 && r.i32() == 8 && r.i32() == 8, "self-test whisper heads");
+    expect(r.i32() == 4 && r.i32() == 2 && r.i32() == 8 && r.i32() == 8, "self-test whisper pos");
+    expect(std::fabs(r.f32() - 1e-5f) < 1e-9f, "self-test whisper eps");
+    expect(r.u32() == 0u, "self-test whisper flags");
+    const uint32_t count = r.u32();
+    expect(count == 50u, "self-test whisper count");
+  }
+  {
+    bool saw_ctx = false;
+    try {
+      import_snapshot(whisper_dir, root / "whisper-bad-ctx", 16);
+    } catch (const std::exception& error) {
+      saw_ctx = std::string(error.what()) == "context";
+    }
+    expect(saw_ctx, "self-test whisper context reject");
+  }
+
   const std::filesystem::path bad = root / "bad";
   std::filesystem::create_directories(bad);
   write_text(bad / "config.json", "{\"model_type\":\"mixtral\"}");
@@ -1259,19 +1573,22 @@ void usage() {
       "       hf self-test\n"
       "\n"
       "import reads config.json and model.safetensors (or a sharded index)\n"
-      "and writes model.bin. model_type qwen3, qwen2, and llama with no\n"
-      "rope_scaling and no sliding window are accepted. qwen3 and llama reject\n"
-      "attention bias. qwen2 with QKV bias writes version 7 and the three\n"
-      "Q, K, and V biases. Q and K, weights and biases, are interleaved per head\n"
-      "so adjacent-pair RoPE matches rotate-half weights. V bias is copied\n"
-      "straight. SwiGLU gate and up are packed into fc1. F16 and BF16 widen to\n"
-      "float32. A tied token table is copied onto lm_head. The checkpoint\n"
-      "records tie_embeddings as false.\n"
+      "and writes model.bin. model_type qwen3, qwen2, llama (with no\n"
+      "rope_scaling and no sliding window), and whisper are accepted. qwen3\n"
+      "and llama reject attention bias. qwen2 with QKV bias writes version 7\n"
+      "and the three Q, K, and V biases. Q and K, weights and biases, are\n"
+      "interleaved per head so adjacent-pair RoPE matches rotate-half weights.\n"
+      "V bias is copied straight. SwiGLU gate and up are packed into fc1.\n"
+      "F16 and BF16 widen to float32. A tied token table is copied onto\n"
+      "lm_head. The checkpoint records tie_embeddings as false. whisper writes\n"
+      "a WSP1 float32 model.bin and copies config, preprocessor, generation,\n"
+      "and tokenizer files for whisper and pipe stt.\n"
       "\n"
-      "qwen3 and qwen2 require tokenizer.json. llama requires tokenizer.json or\n"
-      "tokenizer.model. Those files are copied. chat loads tokenizer.json when\n"
-      "tokenizer.bpe is not in the output directory.\n"
-      "--context N sets max_seq_len. The default is max_position_embeddings.\n"
+      "qwen3, qwen2, and whisper require tokenizer.json. llama requires\n"
+      "tokenizer.json or tokenizer.model. Those files are copied. chat loads\n"
+      "tokenizer.json when tokenizer.bpe is not in the output directory.\n"
+      "--context N sets max_seq_len for decoder models. The default is\n"
+      "max_position_embeddings.\n"
       "\n"
       "Llama 3 rope scaling, Mistral, GPT-2, BERT, MoE, and any other dtype\n"
       "are rejected. A qwen2 file stores only the QKV biases.\n",

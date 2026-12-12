@@ -52,9 +52,9 @@ bool is_whisper_directory(const std::filesystem::path& dir);
 
 class Model {
  public:
-  // dir holds config.json, tokenizer.json, and model.safetensors or
-  // model.safetensors.index.json. F32, F16, and BF16 widen to float32.
-  // The context must outlive the model.
+  // dir holds config.json, tokenizer.json, and either model.bin (from hf import),
+  // model.safetensors, or model.safetensors.index.json. F32, F16, and BF16 widen
+  // to float32. The context must outlive the model.
   static std::unique_ptr<Model> load(nn::Context& ctx, const std::filesystem::path& dir);
 
   // Greedy. Audio is resampled to 16 kHz and split into windows of

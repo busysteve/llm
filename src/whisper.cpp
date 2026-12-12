@@ -4,7 +4,6 @@
 
 #include "nn/context.hpp"
 #include "nn/dtype.hpp"
-#include "nn/layers/embedding.hpp"
 #include "nn/layers/gelu.hpp"
 #include "nn/layers/layer_norm.hpp"
 #include "nn/layers/linear.hpp"
@@ -36,6 +35,9 @@ namespace {
 constexpr double kPi = 3.14159265358979323846;
 constexpr int kMaxMels = 512;
 constexpr uint64_t kMaxHeader = 64ull << 20;
+constexpr uint32_t kWhisperMagic = 0x31505357u;  // "WSP1"
+constexpr uint32_t kWhisperVersion = 1u;
+constexpr uint64_t kResidentDecLimitBytes = 1500ull << 20;
 
 [[noreturn]] void fail(const char* reason) { throw std::runtime_error(reason); }
 
@@ -457,14 +459,143 @@ std::vector<float> take_tensor(const std::map<std::string, Entry>& tensors, cons
   return read_entry(*entry);
 }
 
+std::vector<float> take_optional_tensor(const std::map<std::string, Entry>& tensors, const std::string& name,
+                                        const std::vector<int>& shape) {
+  const Entry* entry = find_tensor(tensors, name);
+  if (!entry) return std::vector<float>(static_cast<size_t>(shape_product(shape)), 0.f);
+  if (entry->shape != shape) fail("tensor");
+  return read_entry(*entry);
+}
+
 bool has_tensor(const std::map<std::string, Entry>& tensors, const std::string& name) {
   return find_tensor(tensors, name) != nullptr;
 }
 
-std::map<std::string, Entry> load_weights(const std::filesystem::path& dir) {
+uint32_t read_u32_le(std::ifstream& in) {
+  unsigned char b[4];
+  in.read(reinterpret_cast<char*>(b), 4);
+  if (!in) fail("model");
+  return static_cast<uint32_t>(b[0]) | (static_cast<uint32_t>(b[1]) << 8) |
+         (static_cast<uint32_t>(b[2]) << 16) | (static_cast<uint32_t>(b[3]) << 24);
+}
+
+int32_t read_i32_le(std::ifstream& in) {
+  const uint32_t u = read_u32_le(in);
+  int32_t v = 0;
+  std::memcpy(&v, &u, sizeof(v));
+  return v;
+}
+
+float read_f32_le(std::ifstream& in) {
+  const uint32_t u = read_u32_le(in);
+  float v = 0.f;
+  std::memcpy(&v, &u, sizeof(v));
+  return v;
+}
+
+struct HeaderDims {
+  int width = 0;
+  int enc_layers = 0;
+  int dec_layers = 0;
+  int enc_heads = 0;
+  int dec_heads = 0;
+  int enc_ff = 0;
+  int dec_ff = 0;
+  int n_mels = 0;
+  int max_source = 0;
+  int max_target = 0;
+  int vocab = 0;
+  float eps = 1e-5f;
+  bool scale = false;
+};
+
+void load_wsp1(std::map<std::string, Entry>& tensors, const std::filesystem::path& path, const HeaderDims& want) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in) fail("model");
+  in.seekg(0, std::ios::end);
+  const std::streamoff total_size = in.tellg();
+  if (total_size < 0) fail("model");
+  in.seekg(0, std::ios::beg);
+  const uint32_t magic = read_u32_le(in);
+  const uint32_t version = read_u32_le(in);
+  if (magic != kWhisperMagic || version != kWhisperVersion) fail("model");
+  const int width = read_i32_le(in);
+  const int enc_layers = read_i32_le(in);
+  const int dec_layers = read_i32_le(in);
+  const int enc_heads = read_i32_le(in);
+  const int dec_heads = read_i32_le(in);
+  const int enc_ff = read_i32_le(in);
+  const int dec_ff = read_i32_le(in);
+  const int n_mels = read_i32_le(in);
+  const int max_source = read_i32_le(in);
+  const int max_target = read_i32_le(in);
+  const int vocab = read_i32_le(in);
+  const float eps = read_f32_le(in);
+  const uint32_t flags = read_u32_le(in);
+  const uint32_t count = read_u32_le(in);
+  const bool scale = (flags & 1u) != 0;
+  if (width != want.width || enc_layers != want.enc_layers || dec_layers != want.dec_layers ||
+      enc_heads != want.enc_heads || dec_heads != want.dec_heads || enc_ff != want.enc_ff ||
+      dec_ff != want.dec_ff || n_mels != want.n_mels || max_source != want.max_source ||
+      max_target != want.max_target || vocab != want.vocab || scale != want.scale ||
+      !(eps > 0.f) || !std::isfinite(eps) || std::fabs(eps - want.eps) > 1e-6f * std::max(1.f, want.eps)) {
+    fail("config");
+  }
+  if (count == 0 || count > 1000000u) fail("model");
+  for (uint32_t i = 0; i < count; ++i) {
+    const uint32_t name_len = read_u32_le(in);
+    if (name_len == 0 || name_len > 4096u) fail("tensor");
+    std::string name(name_len, '\0');
+    in.read(name.data(), static_cast<std::streamsize>(name_len));
+    if (!in) fail("model");
+    const uint32_t rank = read_u32_le(in);
+    if (rank == 0 || rank > 4u) fail("tensor");
+    std::vector<int> shape(rank);
+    for (uint32_t d = 0; d < rank; ++d) {
+      shape[d] = read_i32_le(in);
+      if (shape[d] < 1) fail("tensor");
+    }
+    const uint32_t dtype_code = read_u32_le(in);
+    std::string dtype;
+    uint64_t width_bytes = 0;
+    if (dtype_code == 0u) {
+      dtype = "F32";
+      width_bytes = 4u;
+    } else if (dtype_code == 1u) {
+      dtype = "F16";
+      width_bytes = 2u;
+    } else if (dtype_code == 2u) {
+      dtype = "BF16";
+      width_bytes = 2u;
+    } else {
+      fail("dtype");
+    }
+    const int64_t numel = shape_product(shape);
+    const uint64_t nbytes = static_cast<uint64_t>(numel) * width_bytes;
+    const std::streamoff pos = in.tellg();
+    if (pos < 0 || static_cast<uint64_t>(total_size) < static_cast<uint64_t>(pos) ||
+        static_cast<uint64_t>(total_size) - static_cast<uint64_t>(pos) < nbytes) {
+      fail("tensor");
+    }
+    Entry entry;
+    entry.path = path;
+    entry.offset = static_cast<uint64_t>(pos);
+    entry.nbytes = nbytes;
+    entry.dtype = std::move(dtype);
+    entry.shape = std::move(shape);
+    if (!tensors.emplace(std::move(name), std::move(entry)).second) fail("tensor");
+    in.seekg(static_cast<std::streamoff>(static_cast<uint64_t>(pos) + nbytes));
+    if (!in) fail("model");
+  }
+}
+
+std::map<std::string, Entry> load_weights(const std::filesystem::path& dir, const HeaderDims& want) {
   std::map<std::string, Entry> tensors;
+  const auto bin_path = dir / "model.bin";
   const auto index_path = dir / "model.safetensors.index.json";
-  if (std::filesystem::is_regular_file(index_path)) {
+  if (std::filesystem::is_regular_file(bin_path)) {
+    load_wsp1(tensors, bin_path, want);
+  } else if (std::filesystem::is_regular_file(index_path)) {
     const Json index = read_json(index_path);
     const Json& map = need_key(index, "weight_map", "model");
     if (map.type != Json::Type::Object || map.obj.empty()) fail("model");
@@ -568,34 +699,40 @@ std::vector<double> mel_filters(int n_mels) {
   return filters;
 }
 
-void conv1d(const float* input, int in_channels, int in_time, const float* weight, const float* bias,
-            int out_channels, int kernel, int stride, int pad, std::vector<float>& output, int& out_time) {
+// Permute [out_c, in_c, kernel] -> [out_c, kernel, in_c] so each im2col patch is
+// kernel contiguous rows from a time-major [time, in_c] matrix.
+std::vector<float> permute_conv_weight(const std::vector<float>& src, int out_c, int in_c, int kernel) {
+  std::vector<float> dst(src.size());
+  for (int oc = 0; oc < out_c; ++oc) {
+    for (int k = 0; k < kernel; ++k) {
+      for (int ic = 0; ic < in_c; ++ic) {
+        dst[(static_cast<size_t>(oc) * kernel + k) * in_c + ic] =
+            src[(static_cast<size_t>(oc) * in_c + ic) * kernel + k];
+      }
+    }
+  }
+  return dst;
+}
+
+std::vector<float> im2col_time_major(const float* input, int in_channels, int in_time, int kernel, int stride,
+                                     int pad, int& out_time) {
   if (in_time < 1 || kernel < 1 || stride < 1) fail("mel");
   out_time = (in_time + 2 * pad - kernel) / stride + 1;
   if (out_time < 1) fail("mel");
-  output.assign(static_cast<size_t>(out_channels) * static_cast<size_t>(out_time), 0.f);
-  for (int oc = 0; oc < out_channels; ++oc) {
-    for (int t = 0; t < out_time; ++t) {
-      double sum = bias[oc];
-      const int origin = t * stride - pad;
-      for (int ic = 0; ic < in_channels; ++ic) {
-        const float* w = weight + (static_cast<size_t>(oc) * in_channels + ic) * kernel;
-        for (int k = 0; k < kernel; ++k) {
-          const int ti = origin + k;
-          if (ti < 0 || ti >= in_time) continue;
-          sum += static_cast<double>(w[k]) * input[static_cast<size_t>(ic) * in_time + ti];
-        }
-      }
-      output[static_cast<size_t>(oc) * out_time + t] = static_cast<float>(sum);
+  const size_t row_width = static_cast<size_t>(kernel) * static_cast<size_t>(in_channels);
+  std::vector<float> cols(static_cast<size_t>(out_time) * row_width, 0.f);
+  for (int t = 0; t < out_time; ++t) {
+    const int origin = t * stride - pad;
+    float* dst_row = cols.data() + static_cast<size_t>(t) * row_width;
+    for (int k = 0; k < kernel; ++k) {
+      const int ti = origin + k;
+      if (ti < 0 || ti >= in_time) continue;
+      std::memcpy(dst_row + static_cast<size_t>(k) * static_cast<size_t>(in_channels),
+                  input + static_cast<size_t>(ti) * static_cast<size_t>(in_channels),
+                  static_cast<size_t>(in_channels) * sizeof(float));
     }
   }
-}
-
-void gelu_inplace(std::vector<float>& values) {
-  constexpr float kInvSqrt2 = 0.7071067811865476f;
-  for (float& value : values) {
-    value = 0.5f * value * (1.f + std::erf(value * kInvSqrt2));
-  }
+  return cols;
 }
 
 nn::Tensor upload(nn::Context& ctx, const std::vector<int>& shape, const std::vector<float>& data) {
@@ -612,38 +749,92 @@ void add_into(std::vector<float>& acc, const nn::Tensor& delta) {
   for (size_t i = 0; i < acc.size(); ++i) acc[i] += extra[i];
 }
 
-void store_param(nn::Layer& layer, const std::string& name, const std::vector<float>& data, nn::Context& ctx) {
+void store_param_nosync(nn::Layer& layer, const std::string& name, const std::vector<float>& data) {
   for (nn::NamedParam param : layer.parameters()) {
     if (param.name != name) continue;
     if (!param.value || param.value->numel() != static_cast<int64_t>(data.size())) fail("tensor");
     param.value->copy_from_host(data);
-    ctx.synchronize();
     return;
   }
   fail("tensor");
 }
 
+void store_param(nn::Layer& layer, const std::string& name, const std::vector<float>& data, nn::Context& ctx) {
+  store_param_nosync(layer, name, data);
+  ctx.synchronize();
+}
+
 void load_linear(nn::Linear& layer, const std::map<std::string, Entry>& weights, const std::string& prefix,
-                 int out_features, int in_features, bool bias, nn::Context& ctx) {
-  store_param(layer, "weight", take_tensor(weights, prefix + ".weight", {out_features, in_features}), ctx);
-  if (bias) store_param(layer, "bias", take_tensor(weights, prefix + ".bias", {out_features}), ctx);
+                 int out_features, int in_features, bool bias, bool optional_bias, nn::Context& ctx) {
+  store_param_nosync(layer, "weight", take_tensor(weights, prefix + ".weight", {out_features, in_features}));
+  if (bias) {
+    store_param_nosync(layer, "bias",
+                       optional_bias ? take_optional_tensor(weights, prefix + ".bias", {out_features})
+                                     : take_tensor(weights, prefix + ".bias", {out_features}));
+  }
+  ctx.synchronize();
 }
 
 void load_norm(nn::LayerNorm& layer, const std::map<std::string, Entry>& weights, const std::string& prefix,
                int width, nn::Context& ctx) {
-  store_param(layer, "weight", take_tensor(weights, prefix + ".weight", {width}), ctx);
-  store_param(layer, "bias", take_tensor(weights, prefix + ".bias", {width}), ctx);
+  store_param_nosync(layer, "weight", take_tensor(weights, prefix + ".weight", {width}));
+  store_param_nosync(layer, "bias", take_tensor(weights, prefix + ".bias", {width}));
+  ctx.synchronize();
 }
 
 void load_mha(nn::MultiHeadAttention& attn, const std::map<std::string, Entry>& weights,
               const std::string& prefix, int width, nn::Context& ctx) {
   const char* pairs[4][2] = {{"q_proj", "q"}, {"k_proj", "k"}, {"v_proj", "v"}, {"out_proj", "out"}};
   for (const auto& pair : pairs) {
-    store_param(attn, std::string(pair[1]) + ".weight",
-                take_tensor(weights, prefix + "." + pair[0] + ".weight", {width, width}), ctx);
-    store_param(attn, std::string(pair[1]) + ".bias",
-                take_tensor(weights, prefix + "." + pair[0] + ".bias", {width}), ctx);
+    const bool optional_bias = std::strcmp(pair[0], "k_proj") == 0;
+    store_param_nosync(attn, std::string(pair[1]) + ".weight",
+                       take_tensor(weights, prefix + "." + pair[0] + ".weight", {width, width}));
+    store_param_nosync(attn, std::string(pair[1]) + ".bias",
+                       optional_bias ? take_optional_tensor(weights, prefix + "." + pair[0] + ".bias", {width})
+                                     : take_tensor(weights, prefix + "." + pair[0] + ".bias", {width}));
   }
+  ctx.synchronize();
+}
+
+struct EncWeights {
+  std::vector<float> attn_ln_w;
+  std::vector<float> attn_ln_b;
+  std::vector<float> q_w;
+  std::vector<float> q_b;
+  std::vector<float> k_w;
+  std::vector<float> k_b;
+  std::vector<float> v_w;
+  std::vector<float> v_b;
+  std::vector<float> o_w;
+  std::vector<float> o_b;
+  std::vector<float> mlp_ln_w;
+  std::vector<float> mlp_ln_b;
+  std::vector<float> fc1_w;
+  std::vector<float> fc1_b;
+  std::vector<float> fc2_w;
+  std::vector<float> fc2_b;
+};
+
+EncWeights read_enc_weights(const std::map<std::string, Entry>& weights, const std::string& prefix, int width,
+                            int feed) {
+  EncWeights w;
+  w.attn_ln_w = take_tensor(weights, prefix + ".self_attn_layer_norm.weight", {width});
+  w.attn_ln_b = take_tensor(weights, prefix + ".self_attn_layer_norm.bias", {width});
+  w.q_w = take_tensor(weights, prefix + ".self_attn.q_proj.weight", {width, width});
+  w.q_b = take_tensor(weights, prefix + ".self_attn.q_proj.bias", {width});
+  w.k_w = take_tensor(weights, prefix + ".self_attn.k_proj.weight", {width, width});
+  w.k_b = take_optional_tensor(weights, prefix + ".self_attn.k_proj.bias", {width});
+  w.v_w = take_tensor(weights, prefix + ".self_attn.v_proj.weight", {width, width});
+  w.v_b = take_tensor(weights, prefix + ".self_attn.v_proj.bias", {width});
+  w.o_w = take_tensor(weights, prefix + ".self_attn.out_proj.weight", {width, width});
+  w.o_b = take_tensor(weights, prefix + ".self_attn.out_proj.bias", {width});
+  w.mlp_ln_w = take_tensor(weights, prefix + ".final_layer_norm.weight", {width});
+  w.mlp_ln_b = take_tensor(weights, prefix + ".final_layer_norm.bias", {width});
+  w.fc1_w = take_tensor(weights, prefix + ".fc1.weight", {feed, width});
+  w.fc1_b = take_tensor(weights, prefix + ".fc1.bias", {feed});
+  w.fc2_w = take_tensor(weights, prefix + ".fc2.weight", {width, feed});
+  w.fc2_b = take_tensor(weights, prefix + ".fc2.bias", {width});
+  return w;
 }
 
 struct EncLayer {
@@ -660,8 +851,96 @@ struct EncLayer {
         mlp_ln(ctx, width, eps),
         fc1(ctx, width, feed, true, rng),
         gelu(ctx),
-        fc2(ctx, feed, width, true, rng) {}
+        fc2(ctx, feed, width, true, rng) {
+    attn_ln.set_training(false);
+    attn.set_training(false);
+    mlp_ln.set_training(false);
+    fc1.set_training(false);
+    gelu.set_training(false);
+    fc2.set_training(false);
+  }
+
+  void load_from(const EncWeights& w, nn::Context& ctx) {
+    store_param_nosync(attn_ln, "weight", w.attn_ln_w);
+    store_param_nosync(attn_ln, "bias", w.attn_ln_b);
+    store_param_nosync(attn, "q.weight", w.q_w);
+    store_param_nosync(attn, "q.bias", w.q_b);
+    store_param_nosync(attn, "k.weight", w.k_w);
+    store_param_nosync(attn, "k.bias", w.k_b);
+    store_param_nosync(attn, "v.weight", w.v_w);
+    store_param_nosync(attn, "v.bias", w.v_b);
+    store_param_nosync(attn, "out.weight", w.o_w);
+    store_param_nosync(attn, "out.bias", w.o_b);
+    store_param_nosync(mlp_ln, "weight", w.mlp_ln_w);
+    store_param_nosync(mlp_ln, "bias", w.mlp_ln_b);
+    store_param_nosync(fc1, "weight", w.fc1_w);
+    store_param_nosync(fc1, "bias", w.fc1_b);
+    store_param_nosync(fc2, "weight", w.fc2_w);
+    store_param_nosync(fc2, "bias", w.fc2_b);
+    ctx.synchronize();
+  }
 };
+
+struct DecWeights {
+  std::vector<float> self_ln_w;
+  std::vector<float> self_ln_b;
+  std::vector<float> sq_w;
+  std::vector<float> sq_b;
+  std::vector<float> sk_w;
+  std::vector<float> sk_b;
+  std::vector<float> sv_w;
+  std::vector<float> sv_b;
+  std::vector<float> so_w;
+  std::vector<float> so_b;
+  std::vector<float> cross_ln_w;
+  std::vector<float> cross_ln_b;
+  std::vector<float> cq_w;
+  std::vector<float> cq_b;
+  std::vector<float> ck_w;
+  std::vector<float> ck_b;
+  std::vector<float> cv_w;
+  std::vector<float> cv_b;
+  std::vector<float> co_w;
+  std::vector<float> co_b;
+  std::vector<float> mlp_ln_w;
+  std::vector<float> mlp_ln_b;
+  std::vector<float> fc1_w;
+  std::vector<float> fc1_b;
+  std::vector<float> fc2_w;
+  std::vector<float> fc2_b;
+};
+
+DecWeights read_dec_weights(const std::map<std::string, Entry>& weights, const std::string& prefix, int width,
+                            int feed) {
+  DecWeights w;
+  w.self_ln_w = take_tensor(weights, prefix + ".self_attn_layer_norm.weight", {width});
+  w.self_ln_b = take_tensor(weights, prefix + ".self_attn_layer_norm.bias", {width});
+  w.sq_w = take_tensor(weights, prefix + ".self_attn.q_proj.weight", {width, width});
+  w.sq_b = take_tensor(weights, prefix + ".self_attn.q_proj.bias", {width});
+  w.sk_w = take_tensor(weights, prefix + ".self_attn.k_proj.weight", {width, width});
+  w.sk_b = take_optional_tensor(weights, prefix + ".self_attn.k_proj.bias", {width});
+  w.sv_w = take_tensor(weights, prefix + ".self_attn.v_proj.weight", {width, width});
+  w.sv_b = take_tensor(weights, prefix + ".self_attn.v_proj.bias", {width});
+  w.so_w = take_tensor(weights, prefix + ".self_attn.out_proj.weight", {width, width});
+  w.so_b = take_tensor(weights, prefix + ".self_attn.out_proj.bias", {width});
+  w.cross_ln_w = take_tensor(weights, prefix + ".encoder_attn_layer_norm.weight", {width});
+  w.cross_ln_b = take_tensor(weights, prefix + ".encoder_attn_layer_norm.bias", {width});
+  w.cq_w = take_tensor(weights, prefix + ".encoder_attn.q_proj.weight", {width, width});
+  w.cq_b = take_tensor(weights, prefix + ".encoder_attn.q_proj.bias", {width});
+  w.ck_w = take_tensor(weights, prefix + ".encoder_attn.k_proj.weight", {width, width});
+  w.ck_b = take_optional_tensor(weights, prefix + ".encoder_attn.k_proj.bias", {width});
+  w.cv_w = take_tensor(weights, prefix + ".encoder_attn.v_proj.weight", {width, width});
+  w.cv_b = take_tensor(weights, prefix + ".encoder_attn.v_proj.bias", {width});
+  w.co_w = take_tensor(weights, prefix + ".encoder_attn.out_proj.weight", {width, width});
+  w.co_b = take_tensor(weights, prefix + ".encoder_attn.out_proj.bias", {width});
+  w.mlp_ln_w = take_tensor(weights, prefix + ".final_layer_norm.weight", {width});
+  w.mlp_ln_b = take_tensor(weights, prefix + ".final_layer_norm.bias", {width});
+  w.fc1_w = take_tensor(weights, prefix + ".fc1.weight", {feed, width});
+  w.fc1_b = take_tensor(weights, prefix + ".fc1.bias", {feed});
+  w.fc2_w = take_tensor(weights, prefix + ".fc2.weight", {width, feed});
+  w.fc2_b = take_tensor(weights, prefix + ".fc2.bias", {width});
+  return w;
+}
 
 struct DecLayer {
   nn::LayerNorm self_ln;
@@ -675,8 +954,6 @@ struct DecLayer {
   nn::Linear fc1;
   nn::GELU gelu;
   nn::Linear fc2;
-  std::vector<float> k_host;
-  std::vector<float> v_host;
 
   DecLayer(nn::Context& ctx, int width, int heads, int feed, float eps, std::mt19937& rng)
       : self_ln(ctx, width, eps),
@@ -689,7 +966,49 @@ struct DecLayer {
         mlp_ln(ctx, width, eps),
         fc1(ctx, width, feed, true, rng),
         gelu(ctx),
-        fc2(ctx, feed, width, true, rng) {}
+        fc2(ctx, feed, width, true, rng) {
+    self_ln.set_training(false);
+    self_attn.set_training(false);
+    cross_ln.set_training(false);
+    cq.set_training(false);
+    ck.set_training(false);
+    cv.set_training(false);
+    co.set_training(false);
+    mlp_ln.set_training(false);
+    fc1.set_training(false);
+    gelu.set_training(false);
+    fc2.set_training(false);
+  }
+
+  void load_from(const DecWeights& w, nn::Context& ctx) {
+    store_param_nosync(self_ln, "weight", w.self_ln_w);
+    store_param_nosync(self_ln, "bias", w.self_ln_b);
+    store_param_nosync(self_attn, "q.weight", w.sq_w);
+    store_param_nosync(self_attn, "q.bias", w.sq_b);
+    store_param_nosync(self_attn, "k.weight", w.sk_w);
+    store_param_nosync(self_attn, "k.bias", w.sk_b);
+    store_param_nosync(self_attn, "v.weight", w.sv_w);
+    store_param_nosync(self_attn, "v.bias", w.sv_b);
+    store_param_nosync(self_attn, "out.weight", w.so_w);
+    store_param_nosync(self_attn, "out.bias", w.so_b);
+    store_param_nosync(cross_ln, "weight", w.cross_ln_w);
+    store_param_nosync(cross_ln, "bias", w.cross_ln_b);
+    store_param_nosync(cq, "weight", w.cq_w);
+    store_param_nosync(cq, "bias", w.cq_b);
+    store_param_nosync(ck, "weight", w.ck_w);
+    store_param_nosync(ck, "bias", w.ck_b);
+    store_param_nosync(cv, "weight", w.cv_w);
+    store_param_nosync(cv, "bias", w.cv_b);
+    store_param_nosync(co, "weight", w.co_w);
+    store_param_nosync(co, "bias", w.co_b);
+    store_param_nosync(mlp_ln, "weight", w.mlp_ln_w);
+    store_param_nosync(mlp_ln, "bias", w.mlp_ln_b);
+    store_param_nosync(fc1, "weight", w.fc1_w);
+    store_param_nosync(fc1, "bias", w.fc1_b);
+    store_param_nosync(fc2, "weight", w.fc2_w);
+    store_param_nosync(fc2, "bias", w.fc2_b);
+    ctx.synchronize();
+  }
 };
 
 void attend(const float* query, const float* key, const float* value, int heads, int dh, int time,
@@ -863,18 +1182,21 @@ Mel log_mel(const std::vector<float>& samples, int n_mels) {
   mel.value.assign(static_cast<size_t>(n_mels) * static_cast<size_t>(frames), 0.f);
   std::vector<double> power(kFreqs);
   std::vector<double> column(static_cast<size_t>(n_mels));
+  double frame_x[kNfft];
   double peak = -1e300;
   for (int frame = 0; frame < frames; ++frame) {
     const int origin = frame * kHop - kNfft / 2;
+    for (int t = 0; t < kNfft; ++t) {
+      frame_x[t] = static_cast<double>(reflect_at(samples, origin + t)) * window[static_cast<size_t>(t)];
+    }
     for (int bin = 0; bin < kFreqs; ++bin) {
       double real = 0.0;
       double imag = 0.0;
       const double* cos_row = cos_table.data() + static_cast<size_t>(bin) * kNfft;
       const double* sin_row = sin_table.data() + static_cast<size_t>(bin) * kNfft;
       for (int t = 0; t < kNfft; ++t) {
-        const double x = static_cast<double>(reflect_at(samples, origin + t)) * window[static_cast<size_t>(t)];
-        real += x * cos_row[t];
-        imag += x * sin_row[t];
+        real += frame_x[t] * cos_row[t];
+        imag += frame_x[t] * sin_row[t];
       }
       power[static_cast<size_t>(bin)] = real * real + imag * imag;
     }
@@ -925,22 +1247,27 @@ struct Model::Impl {
   int max_target = 0;
   int vocab = 0;
   int chunk_samples = 0;
+  int dec_layers = 0;
   bool scale = false;
   int eos = -1;
   int sot = -1;
   int notime = -1;
   int translate = -1;
   std::unique_ptr<HfTokenizer> tok;
-  std::vector<float> conv1_w;
-  std::vector<float> conv1_b;
-  std::vector<float> conv2_w;
-  std::vector<float> conv2_b;
+  std::unique_ptr<nn::Linear> conv1_lin;
+  std::unique_ptr<nn::Linear> conv2_lin;
+  std::unique_ptr<nn::GELU> conv_gelu;
   std::vector<float> enc_pos;
   std::vector<float> dec_pos;
-  std::vector<std::unique_ptr<EncLayer>> encoder;
+  std::vector<float> tok_emb;
+  std::vector<EncWeights> enc_weights;
+  std::unique_ptr<EncLayer> enc_scratch;
   std::unique_ptr<nn::LayerNorm> enc_ln;
-  std::unique_ptr<nn::Embedding> tokens;
   std::vector<std::unique_ptr<DecLayer>> decoder;
+  std::vector<DecWeights> dec_weights;
+  std::unique_ptr<DecLayer> dec_scratch;
+  std::vector<std::vector<float>> cross_k;
+  std::vector<std::vector<float>> cross_v;
   std::unique_ptr<nn::LayerNorm> dec_ln;
   std::unique_ptr<nn::Linear> proj;
   std::vector<char> ban;
@@ -948,39 +1275,44 @@ struct Model::Impl {
 
   std::vector<float> embed_id(int32_t id) const {
     if (id < 0 || id >= vocab) throw std::invalid_argument("prompt");
-    nn::IndexTensor index(*ctx, {1, 1});
-    const int64_t value = id;
-    index.copy_from_host(&value, 1);
-    const std::vector<float> row = tokens->forward_indices(index).to_host();
-    if (row.size() != static_cast<size_t>(width)) fail("tensor");
-    return row;
+    const size_t offset = static_cast<size_t>(id) * static_cast<size_t>(width);
+    return std::vector<float>(tok_emb.begin() + static_cast<std::ptrdiff_t>(offset),
+                              tok_emb.begin() + static_cast<std::ptrdiff_t>(offset + static_cast<size_t>(width)));
+  }
+
+  DecLayer& dec_layer_at(size_t index) {
+    if (!decoder.empty()) return *decoder[index];
+    dec_scratch->load_from(dec_weights[index], *ctx);
+    return *dec_scratch;
   }
 
   nn::Tensor encode(const std::vector<float>& samples) {
     const Mel mel = log_mel(samples, n_mels);
-    std::vector<float> hidden;
-    int time = 0;
-    conv1d(mel.value.data(), n_mels, mel.frames, conv1_w.data(), conv1_b.data(), width, 3, 1, 1, hidden, time);
-    gelu_inplace(hidden);
-    std::vector<float> strided;
-    int out_time = 0;
-    conv1d(hidden.data(), width, time, conv2_w.data(), conv2_b.data(), width, 3, 2, 1, strided, out_time);
-    gelu_inplace(strided);
-    if (out_time != max_source) fail("mel");
-    std::vector<float> sequence(static_cast<size_t>(out_time) * static_cast<size_t>(width));
-    for (int t = 0; t < out_time; ++t) {
-      for (int c = 0; c < width; ++c) {
-        sequence[static_cast<size_t>(t) * width + c] =
-            strided[static_cast<size_t>(c) * out_time + t] + enc_pos[static_cast<size_t>(t) * width + c];
+    std::vector<float> mel_t(static_cast<size_t>(mel.frames) * static_cast<size_t>(n_mels));
+    for (int t = 0; t < mel.frames; ++t) {
+      for (int c = 0; c < n_mels; ++c) {
+        mel_t[static_cast<size_t>(t) * n_mels + c] = mel.value[static_cast<size_t>(c) * mel.frames + t];
       }
     }
+    int time = 0;
+    const std::vector<float> col1 = im2col_time_major(mel_t.data(), n_mels, mel.frames, 3, 1, 1, time);
+    const std::vector<float> hidden =
+        conv_gelu->forward(conv1_lin->forward(upload(*ctx, {1, time, 3 * n_mels}, col1))).to_host();
+    int out_time = 0;
+    const std::vector<float> col2 = im2col_time_major(hidden.data(), width, time, 3, 2, 1, out_time);
+    std::vector<float> sequence =
+        conv_gelu->forward(conv2_lin->forward(upload(*ctx, {1, out_time, 3 * width}, col2))).to_host();
+    if (out_time != max_source || sequence.size() != enc_pos.size()) fail("mel");
+    for (size_t i = 0; i < sequence.size(); ++i) sequence[i] += enc_pos[i];
     nn::Tensor x = upload(*ctx, {1, out_time, width}, sequence);
-    for (const std::unique_ptr<EncLayer>& layer : encoder) {
+    for (const EncWeights& w : enc_weights) {
+      enc_scratch->load_from(w, *ctx);
       std::vector<float> residual = x.to_host();
-      add_into(residual, layer->attn.forward(layer->attn_ln.forward(x)));
+      add_into(residual, enc_scratch->attn.forward(enc_scratch->attn_ln.forward(x)));
       x = upload(*ctx, x.shape(), residual);
       residual = x.to_host();
-      add_into(residual, layer->fc2.forward(layer->gelu.forward(layer->fc1.forward(layer->mlp_ln.forward(x)))));
+      add_into(residual, enc_scratch->fc2.forward(
+                             enc_scratch->gelu.forward(enc_scratch->fc1.forward(enc_scratch->mlp_ln.forward(x)))));
       x = upload(*ctx, x.shape(), residual);
     }
     return upload(*ctx, {1, out_time, width}, enc_ln->forward(x).to_host());
@@ -997,8 +1329,8 @@ struct Model::Impl {
     }
     for (int c = 0; c < width; ++c) hidden[static_cast<size_t>(c)] += dec_pos[static_cast<size_t>(pos) * width + c];
     nn::Tensor x = upload(*ctx, {1, 1, width}, hidden);
-    for (size_t layer_i = 0; layer_i < decoder.size(); ++layer_i) {
-      DecLayer& layer = *decoder[layer_i];
+    for (size_t layer_i = 0; layer_i < static_cast<size_t>(dec_layers); ++layer_i) {
+      DecLayer& layer = dec_layer_at(layer_i);
       std::vector<float> residual = x.to_host();
       add_into(residual, layer.self_attn.forward_cached(layer.self_ln.forward(x), caches[layer_i]));
       x = upload(*ctx, {1, 1, width}, residual);
@@ -1007,7 +1339,8 @@ struct Model::Impl {
       const std::vector<float> query = layer.cq.forward(layer.cross_ln.forward(x)).to_host();
       if (query.size() != static_cast<size_t>(width)) fail("tensor");
       std::vector<float> mixed(static_cast<size_t>(width));
-      attend(query.data(), layer.k_host.data(), layer.v_host.data(), dec_heads, dec_dh, enc_time, mixed.data());
+      attend(query.data(), cross_k[layer_i].data(), cross_v[layer_i].data(), dec_heads, dec_dh, enc_time,
+             mixed.data());
       nn::Tensor mixed_t = upload(*ctx, {1, 1, width}, mixed);
       add_into(residual, layer.co.forward(mixed_t));
       x = upload(*ctx, {1, 1, width}, residual);
@@ -1043,20 +1376,24 @@ struct Model::Impl {
   std::string transcribe_chunk(const std::vector<float>& samples, const Config& cfg) {
     const nn::Tensor memory = encode(samples);
     const int enc_time = memory.shape()[1];
-    for (const std::unique_ptr<DecLayer>& layer : decoder) {
-      layer->k_host = layer->ck.forward(memory).to_host();
-      layer->v_host = layer->cv.forward(memory).to_host();
-      if (layer->k_host.size() != static_cast<size_t>(enc_time) * static_cast<size_t>(width) ||
-          layer->v_host.size() != layer->k_host.size()) {
+    cross_k.resize(static_cast<size_t>(dec_layers));
+    cross_v.resize(static_cast<size_t>(dec_layers));
+    for (size_t i = 0; i < static_cast<size_t>(dec_layers); ++i) {
+      DecLayer& layer = dec_layer_at(i);
+      cross_k[i] = layer.ck.forward(memory).to_host();
+      cross_v[i] = layer.cv.forward(memory).to_host();
+      if (cross_k[i].size() != static_cast<size_t>(enc_time) * static_cast<size_t>(width) ||
+          cross_v[i].size() != cross_k[i].size()) {
         fail("tensor");
       }
     }
     // Cache holds tensors, so it has no default constructor. reset_cache replaces the placeholders.
     std::vector<nn::MultiHeadAttention::Cache> caches;
-    caches.reserve(decoder.size());
-    for (size_t i = 0; i < decoder.size(); ++i) {
+    caches.reserve(static_cast<size_t>(dec_layers));
+    DecLayer& ref_dec = !decoder.empty() ? *decoder[0] : *dec_scratch;
+    for (int i = 0; i < dec_layers; ++i) {
       nn::MultiHeadAttention::Cache cache{nn::Tensor(*ctx, {1, 1, 1, 1}), nn::Tensor(*ctx, {1, 1, 1, 1}), 0};
-      decoder[i]->self_attn.reset_cache(cache, 1, max_target);
+      ref_dec.self_attn.reset_cache(cache, 1, max_target);
       caches.push_back(std::move(cache));
     }
 
@@ -1222,22 +1559,33 @@ std::unique_ptr<Model> Model::load(nn::Context& ctx, const std::filesystem::path
     if (value->type != Json::Type::Null && as_i32(*value, "tokenizer") != sot) fail("tokenizer");
   }
 
-  std::vector<int> suppress = int_list(find_key(cfg, "suppress_tokens"));
-  std::vector<int> begin_ban = int_list(find_key(cfg, "begin_suppress_tokens"));
-  if (suppress.empty() && begin_ban.empty() && std::filesystem::is_regular_file(dir / "generation_config.json")) {
+  std::optional<std::vector<int>> gen_suppress;
+  std::optional<std::vector<int>> gen_begin_ban;
+  if (std::filesystem::is_regular_file(dir / "generation_config.json")) {
     const Json gen = read_json(dir / "generation_config.json");
     if (gen.type != Json::Type::Object) fail("json");
-    suppress = int_list(find_key(gen, "suppress_tokens"));
-    begin_ban = int_list(find_key(gen, "begin_suppress_tokens"));
+    if (const Json* v = find_key(gen, "suppress_tokens"); v && v->type != Json::Type::Null) {
+      gen_suppress = int_list(v);
+    }
+    if (const Json* v = find_key(gen, "begin_suppress_tokens"); v && v->type != Json::Type::Null) {
+      gen_begin_ban = int_list(v);
+    }
   }
+  std::vector<int> suppress =
+      gen_suppress ? std::move(*gen_suppress) : int_list(find_key(cfg, "suppress_tokens"));
+  std::vector<int> begin_ban =
+      gen_begin_ban ? std::move(*gen_begin_ban) : int_list(find_key(cfg, "begin_suppress_tokens"));
   for (const char* name : {"<|startoftranscript|>", "<|translate|>", "<|transcribe|>", "<|notimestamps|>",
-                           "<|startoflm|>", "<|startofprev|>"}) {
+                           "<|startoflm|>", "<|startofprev|>", "<|nospeech|>", "<|nocaptions|>"}) {
     if (const std::optional<int32_t> id = maybe_id(*tok, name)) suppress.push_back(*id);
   }
   if (const std::optional<int32_t> stamp = maybe_id(*tok, "<|0.00|>")) {
     for (int id = *stamp; id < vocab; ++id) suppress.push_back(id);
   }
   std::vector<char> ban(static_cast<size_t>(vocab), 0);
+  for (int id = 0; id < vocab; ++id) {
+    if (!tok->has_token(id)) ban[static_cast<size_t>(id)] = 1;
+  }
   for (int id : suppress) {
     if (id == eos) continue;
     if (id < 0 || id >= vocab) fail("config");
@@ -1247,7 +1595,9 @@ std::unique_ptr<Model> Model::load(nn::Context& ctx, const std::filesystem::path
     if (id < 0 || id >= vocab) fail("config");
   }
 
-  const std::map<std::string, Entry> weights = load_weights(dir);
+  const HeaderDims header_dims{width,  enc_layers, dec_layers, enc_heads, dec_heads, enc_ff, dec_ff,
+                               n_mels, max_source, max_target, vocab,     eps,       scale};
+  const std::map<std::string, Entry> weights = load_weights(dir, header_dims);
   std::mt19937 rng(1);
   auto impl = std::make_unique<Impl>();
   impl->ctx = &ctx;
@@ -1260,6 +1610,7 @@ std::unique_ptr<Model> Model::load(nn::Context& ctx, const std::filesystem::path
   impl->max_target = max_target;
   impl->vocab = vocab;
   impl->chunk_samples = kHop * 2 * max_source;
+  impl->dec_layers = dec_layers;
   impl->scale = scale;
   impl->eos = eos;
   impl->sot = sot;
@@ -1268,62 +1619,70 @@ std::unique_ptr<Model> Model::load(nn::Context& ctx, const std::filesystem::path
   impl->tok = std::move(tok);
   impl->ban = std::move(ban);
   impl->begin_ban = std::move(begin_ban);
-  impl->conv1_w = take_tensor(weights, "encoder.conv1.weight", {width, n_mels, 3});
-  impl->conv1_b = take_tensor(weights, "encoder.conv1.bias", {width});
-  impl->conv2_w = take_tensor(weights, "encoder.conv2.weight", {width, width, 3});
-  impl->conv2_b = take_tensor(weights, "encoder.conv2.bias", {width});
+
+  impl->conv1_lin = std::make_unique<nn::Linear>(ctx, 3 * n_mels, width, true, rng);
+  store_param_nosync(
+      *impl->conv1_lin, "weight",
+      permute_conv_weight(take_tensor(weights, "encoder.conv1.weight", {width, n_mels, 3}), width, n_mels, 3));
+  store_param_nosync(*impl->conv1_lin, "bias", take_tensor(weights, "encoder.conv1.bias", {width}));
+  impl->conv1_lin->set_training(false);
+
+  impl->conv2_lin = std::make_unique<nn::Linear>(ctx, 3 * width, width, true, rng);
+  store_param_nosync(
+      *impl->conv2_lin, "weight",
+      permute_conv_weight(take_tensor(weights, "encoder.conv2.weight", {width, width, 3}), width, width, 3));
+  store_param_nosync(*impl->conv2_lin, "bias", take_tensor(weights, "encoder.conv2.bias", {width}));
+  impl->conv2_lin->set_training(false);
+  ctx.synchronize();
+
+  impl->conv_gelu = std::make_unique<nn::GELU>(ctx);
+  impl->conv_gelu->set_training(false);
+
   impl->enc_pos = take_tensor(weights, "encoder.embed_positions.weight", {max_source, width});
   impl->dec_pos = take_tensor(weights, "decoder.embed_positions.weight", {max_target, width});
-  impl->encoder.reserve(static_cast<size_t>(enc_layers));
+  impl->tok_emb = take_tensor(weights, "decoder.embed_tokens.weight", {vocab, width});
+
+  impl->enc_weights.reserve(static_cast<size_t>(enc_layers));
   for (int layer = 0; layer < enc_layers; ++layer) {
-    auto block = std::make_unique<EncLayer>(ctx, width, enc_heads, enc_ff, eps, rng);
     const std::string prefix = "encoder.layers." + std::to_string(layer);
-    load_mha(block->attn, weights, prefix + ".self_attn", width, ctx);
-    load_norm(block->attn_ln, weights, prefix + ".self_attn_layer_norm", width, ctx);
-    load_linear(block->fc1, weights, prefix + ".fc1", enc_ff, width, true, ctx);
-    load_linear(block->fc2, weights, prefix + ".fc2", width, enc_ff, true, ctx);
-    load_norm(block->mlp_ln, weights, prefix + ".final_layer_norm", width, ctx);
-    block->attn_ln.set_training(false);
-    block->attn.set_training(false);
-    block->mlp_ln.set_training(false);
-    block->fc1.set_training(false);
-    block->gelu.set_training(false);
-    block->fc2.set_training(false);
-    impl->encoder.push_back(std::move(block));
+    impl->enc_weights.push_back(read_enc_weights(weights, prefix, width, enc_ff));
   }
+  impl->enc_scratch = std::make_unique<EncLayer>(ctx, width, enc_heads, enc_ff, eps, rng);
+
   impl->enc_ln = std::make_unique<nn::LayerNorm>(ctx, width, eps);
   load_norm(*impl->enc_ln, weights, "encoder.layer_norm", width, ctx);
   impl->enc_ln->set_training(false);
-  impl->tokens = std::make_unique<nn::Embedding>(ctx, vocab, width, rng);
-  store_param(*impl->tokens, "weight", take_tensor(weights, "decoder.embed_tokens.weight", {vocab, width}), ctx);
-  impl->tokens->set_training(false);
-  impl->decoder.reserve(static_cast<size_t>(dec_layers));
-  for (int layer = 0; layer < dec_layers; ++layer) {
-    auto block = std::make_unique<DecLayer>(ctx, width, dec_heads, dec_ff, eps, rng);
-    const std::string prefix = "decoder.layers." + std::to_string(layer);
-    load_mha(block->self_attn, weights, prefix + ".self_attn", width, ctx);
-    load_norm(block->self_ln, weights, prefix + ".self_attn_layer_norm", width, ctx);
-    load_linear(block->cq, weights, prefix + ".encoder_attn.q_proj", width, width, true, ctx);
-    load_linear(block->ck, weights, prefix + ".encoder_attn.k_proj", width, width, true, ctx);
-    load_linear(block->cv, weights, prefix + ".encoder_attn.v_proj", width, width, true, ctx);
-    load_linear(block->co, weights, prefix + ".encoder_attn.out_proj", width, width, true, ctx);
-    load_norm(block->cross_ln, weights, prefix + ".encoder_attn_layer_norm", width, ctx);
-    load_linear(block->fc1, weights, prefix + ".fc1", dec_ff, width, true, ctx);
-    load_linear(block->fc2, weights, prefix + ".fc2", width, dec_ff, true, ctx);
-    load_norm(block->mlp_ln, weights, prefix + ".final_layer_norm", width, ctx);
-    block->self_ln.set_training(false);
-    block->self_attn.set_training(false);
-    block->cross_ln.set_training(false);
-    block->cq.set_training(false);
-    block->ck.set_training(false);
-    block->cv.set_training(false);
-    block->co.set_training(false);
-    block->mlp_ln.set_training(false);
-    block->fc1.set_training(false);
-    block->gelu.set_training(false);
-    block->fc2.set_training(false);
-    impl->decoder.push_back(std::move(block));
+
+  const uint64_t dec_layer_params =
+      8ull * static_cast<uint64_t>(width) * static_cast<uint64_t>(width) +
+      2ull * static_cast<uint64_t>(width) * static_cast<uint64_t>(dec_ff);
+  const uint64_t dec_total_bytes = static_cast<uint64_t>(dec_layers) * dec_layer_params * 8ull;
+  if (dec_total_bytes <= kResidentDecLimitBytes) {
+    impl->decoder.reserve(static_cast<size_t>(dec_layers));
+    for (int layer = 0; layer < dec_layers; ++layer) {
+      auto block = std::make_unique<DecLayer>(ctx, width, dec_heads, dec_ff, eps, rng);
+      const std::string prefix = "decoder.layers." + std::to_string(layer);
+      load_mha(block->self_attn, weights, prefix + ".self_attn", width, ctx);
+      load_norm(block->self_ln, weights, prefix + ".self_attn_layer_norm", width, ctx);
+      load_linear(block->cq, weights, prefix + ".encoder_attn.q_proj", width, width, true, false, ctx);
+      load_linear(block->ck, weights, prefix + ".encoder_attn.k_proj", width, width, true, true, ctx);
+      load_linear(block->cv, weights, prefix + ".encoder_attn.v_proj", width, width, true, false, ctx);
+      load_linear(block->co, weights, prefix + ".encoder_attn.out_proj", width, width, true, false, ctx);
+      load_norm(block->cross_ln, weights, prefix + ".encoder_attn_layer_norm", width, ctx);
+      load_linear(block->fc1, weights, prefix + ".fc1", dec_ff, width, true, false, ctx);
+      load_linear(block->fc2, weights, prefix + ".fc2", width, dec_ff, true, false, ctx);
+      load_norm(block->mlp_ln, weights, prefix + ".final_layer_norm", width, ctx);
+      impl->decoder.push_back(std::move(block));
+    }
+  } else {
+    impl->dec_weights.reserve(static_cast<size_t>(dec_layers));
+    for (int layer = 0; layer < dec_layers; ++layer) {
+      const std::string prefix = "decoder.layers." + std::to_string(layer);
+      impl->dec_weights.push_back(read_dec_weights(weights, prefix, width, dec_ff));
+    }
+    impl->dec_scratch = std::make_unique<DecLayer>(ctx, width, dec_heads, dec_ff, eps, rng);
   }
+
   impl->dec_ln = std::make_unique<nn::LayerNorm>(ctx, width, eps);
   load_norm(*impl->dec_ln, weights, "decoder.layer_norm", width, ctx);
   impl->dec_ln->set_training(false);
@@ -1331,7 +1690,7 @@ std::unique_ptr<Model> Model::load(nn::Context& ctx, const std::filesystem::path
   if (has_tensor(weights, "proj_out.weight")) {
     store_param(*impl->proj, "weight", take_tensor(weights, "proj_out.weight", {vocab, width}), ctx);
   } else {
-    store_param(*impl->proj, "weight", take_tensor(weights, "decoder.embed_tokens.weight", {vocab, width}), ctx);
+    store_param(*impl->proj, "weight", impl->tok_emb, ctx);
   }
   impl->proj->set_training(false);
   return std::unique_ptr<Model>(new Model(std::move(impl)));

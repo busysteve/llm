@@ -1,13 +1,16 @@
 #include "llm/whisper.hpp"
 
 #include "nn/context.hpp"
+#include "nn/dtype.hpp"
 
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -103,11 +106,230 @@ void test_reject(nn::Context& ctx) {
   std::filesystem::remove_all(dir);
 }
 
+void test_no_k_bias_and_wsp1(nn::Context& ctx) {
+  ctx.set_activation_dtype(nn::DType::Float32);
+  const std::filesystem::path dir = std::filesystem::temp_directory_path() / "llm-whisper-v3-shape";
+  std::filesystem::remove_all(dir);
+  std::filesystem::create_directories(dir);
+  // Mirrors real OpenAI Whisper checkpoints: no k_proj.bias, tied proj_out,
+  // config.json sets begin_suppress_tokens while generation_config.json sets suppress_tokens.
+  write_text(dir / "config.json",
+             "{\n"
+             "  \"model_type\": \"whisper\",\n"
+             "  \"activation_function\": \"gelu\",\n"
+             "  \"d_model\": 4,\n"
+             "  \"encoder_layers\": 1,\n"
+             "  \"decoder_layers\": 1,\n"
+             "  \"encoder_attention_heads\": 2,\n"
+             "  \"decoder_attention_heads\": 2,\n"
+             "  \"encoder_ffn_dim\": 8,\n"
+             "  \"decoder_ffn_dim\": 8,\n"
+             "  \"num_mel_bins\": 4,\n"
+             "  \"max_source_positions\": 2,\n"
+             "  \"max_target_positions\": 8,\n"
+             "  \"vocab_size\": 9,\n"
+             "  \"scale_embedding\": false,\n"
+             "  \"eos_token_id\": 0,\n"
+             "  \"decoder_start_token_id\": 1,\n"
+             "  \"begin_suppress_tokens\": [7]\n"
+             "}\n");
+  write_text(dir / "generation_config.json",
+             "{\n"
+             "  \"suppress_tokens\": [5],\n"
+             "  \"begin_suppress_tokens\": []\n"
+             "}\n");
+  write_text(dir / "tokenizer.json",
+             "{\n"
+             "  \"model\": {\n"
+             "    \"type\": \"BPE\",\n"
+             "    \"dropout\": null,\n"
+             "    \"unk_token\": null,\n"
+             "    \"continuing_subword_prefix\": \"\",\n"
+             "    \"end_of_word_suffix\": \"\",\n"
+             "    \"fuse_unk\": false,\n"
+             "    \"byte_fallback\": false,\n"
+             "    \"vocab\": {\"!\": 0},\n"
+             "    \"merges\": []\n"
+             "  },\n"
+             "  \"added_tokens\": [\n"
+             "    {\"id\": 0, \"content\": \"<|endoftext|>\", \"lstrip\": false, \"rstrip\": false, \"single_word\": false},\n"
+             "    {\"id\": 1, \"content\": \"<|startoftranscript|>\", \"lstrip\": false, \"rstrip\": false, \"single_word\": false},\n"
+             "    {\"id\": 2, \"content\": \"<|en|>\", \"lstrip\": false, \"rstrip\": false, \"single_word\": false},\n"
+             "    {\"id\": 3, \"content\": \"<|transcribe|>\", \"lstrip\": false, \"rstrip\": false, \"single_word\": false},\n"
+             "    {\"id\": 4, \"content\": \"<|translate|>\", \"lstrip\": false, \"rstrip\": false, \"single_word\": false},\n"
+             "    {\"id\": 5, \"content\": \"bad\", \"lstrip\": false, \"rstrip\": false, \"single_word\": false},\n"
+             "    {\"id\": 6, \"content\": \"<|notimestamps|>\", \"lstrip\": false, \"rstrip\": false, \"single_word\": false},\n"
+             "    {\"id\": 7, \"content\": \"ok\", \"lstrip\": false, \"rstrip\": false, \"single_word\": false},\n"
+             "    {\"id\": 8, \"content\": \"<|0.00|>\", \"lstrip\": false, \"rstrip\": false, \"single_word\": false}\n"
+             "  ],\n"
+             "  \"pre_tokenizer\": {\"type\": \"ByteLevel\", \"add_prefix_space\": false, \"use_regex\": true},\n"
+             "  \"decoder\": {\"type\": \"ByteLevel\", \"add_prefix_space\": false}\n"
+             "}\n");
+
+  struct TensorSpec {
+    std::string name;
+    std::vector<int> shape;
+    std::vector<float> data;
+  };
+  std::vector<TensorSpec> tensors;
+  auto push = [&](const std::string& name, std::vector<int> shape, float fill) {
+    size_t n = 1;
+    for (int d : shape) n *= static_cast<size_t>(d);
+    tensors.push_back(TensorSpec{name, std::move(shape), std::vector<float>(n, fill)});
+  };
+  push("model.encoder.conv1.weight", {4, 4, 3}, 0.f);
+  push("model.encoder.conv1.bias", {4}, 0.f);
+  push("model.encoder.conv2.weight", {4, 4, 3}, 0.f);
+  push("model.encoder.conv2.bias", {4}, 0.f);
+  push("model.encoder.embed_positions.weight", {2, 4}, 0.f);
+  for (const char* p : {"q_proj", "k_proj", "v_proj", "out_proj"}) {
+    push(std::string("model.encoder.layers.0.self_attn.") + p + ".weight", {4, 4}, 0.f);
+    if (std::strcmp(p, "k_proj") != 0) {
+      push(std::string("model.encoder.layers.0.self_attn.") + p + ".bias", {4}, 0.f);
+    }
+  }
+  push("model.encoder.layers.0.self_attn_layer_norm.weight", {4}, 1.f);
+  push("model.encoder.layers.0.self_attn_layer_norm.bias", {4}, 0.f);
+  push("model.encoder.layers.0.fc1.weight", {8, 4}, 0.f);
+  push("model.encoder.layers.0.fc1.bias", {8}, 0.f);
+  push("model.encoder.layers.0.fc2.weight", {4, 8}, 0.f);
+  push("model.encoder.layers.0.fc2.bias", {4}, 0.f);
+  push("model.encoder.layers.0.final_layer_norm.weight", {4}, 1.f);
+  push("model.encoder.layers.0.final_layer_norm.bias", {4}, 0.f);
+  push("model.encoder.layer_norm.weight", {4}, 1.f);
+  push("model.encoder.layer_norm.bias", {4}, 0.f);
+  push("model.decoder.embed_tokens.weight", {9, 4}, 0.f);
+  // Tied proj_out = embed_tokens.
+  // Step 1 (tok 6 = [1,0,0,0], LN = [1.73,-0.58,-0.58,-0.58]):
+  //   tok 5 ("bad") scores +3.46 (suppressed by generation_config.json),
+  //   tok 7 ("ok") scores +1.15 (allowed since generation_config.json clears begin_suppress_tokens),
+  //   tok 0 (eos) scores -1.73. So tok 7 wins.
+  // Step 2 (tok 7 = [1,1,0,0], LN = [1,1,-1,-1]):
+  //   tok 0 (eos) scores +3.0 > tok 7 (+2.0), stopping the loop.
+  tensors.back().data[0 * 4 + 1] = 3.f;
+  tensors.back().data[6 * 4 + 0] = 1.f;
+  tensors.back().data[5 * 4 + 0] = 2.f;
+  tensors.back().data[7 * 4 + 0] = 1.f;
+  tensors.back().data[7 * 4 + 1] = 1.f;
+  push("model.decoder.embed_positions.weight", {8, 4}, 0.f);
+  for (const char* p : {"q_proj", "k_proj", "v_proj", "out_proj"}) {
+    push(std::string("model.decoder.layers.0.self_attn.") + p + ".weight", {4, 4}, 0.f);
+    if (std::strcmp(p, "k_proj") != 0) {
+      push(std::string("model.decoder.layers.0.self_attn.") + p + ".bias", {4}, 0.f);
+    }
+    push(std::string("model.decoder.layers.0.encoder_attn.") + p + ".weight", {4, 4}, 0.f);
+    if (std::strcmp(p, "k_proj") != 0) {
+      push(std::string("model.decoder.layers.0.encoder_attn.") + p + ".bias", {4}, 0.f);
+    }
+  }
+  push("model.decoder.layers.0.self_attn_layer_norm.weight", {4}, 1.f);
+  push("model.decoder.layers.0.self_attn_layer_norm.bias", {4}, 0.f);
+  push("model.decoder.layers.0.encoder_attn_layer_norm.weight", {4}, 1.f);
+  push("model.decoder.layers.0.encoder_attn_layer_norm.bias", {4}, 0.f);
+  push("model.decoder.layers.0.fc1.weight", {8, 4}, 0.f);
+  push("model.decoder.layers.0.fc1.bias", {8}, 0.f);
+  push("model.decoder.layers.0.fc2.weight", {4, 8}, 0.f);
+  push("model.decoder.layers.0.fc2.bias", {4}, 0.f);
+  push("model.decoder.layers.0.final_layer_norm.weight", {4}, 1.f);
+  push("model.decoder.layers.0.final_layer_norm.bias", {4}, 0.f);
+  push("model.decoder.layer_norm.weight", {4}, 1.f);
+  push("model.decoder.layer_norm.bias", {4}, 0.f);
+
+  // Write safetensors and check transcription.
+  {
+    std::ostringstream hdr;
+    hdr << '{';
+    uint64_t off = 0;
+    for (size_t i = 0; i < tensors.size(); ++i) {
+      if (i) hdr << ',';
+      const uint64_t nb = static_cast<uint64_t>(tensors[i].data.size()) * 4u;
+      hdr << '"' << tensors[i].name << "\":{\"dtype\":\"F32\",\"shape\":[";
+      for (size_t d = 0; d < tensors[i].shape.size(); ++d) {
+        if (d) hdr << ',';
+        hdr << tensors[i].shape[d];
+      }
+      hdr << "],\"data_offsets\":[" << off << ',' << (off + nb) << "]}";
+      off += nb;
+    }
+    hdr << '}';
+    const std::string text = hdr.str();
+    std::ofstream out(dir / "model.safetensors", std::ios::binary);
+    CHECK(static_cast<bool>(out));
+    const uint64_t len = text.size();
+    unsigned char lb[8];
+    for (int i = 0; i < 8; ++i) lb[i] = static_cast<unsigned char>((len >> (8 * i)) & 0xffu);
+    out.write(reinterpret_cast<char*>(lb), 8);
+    out.write(text.data(), static_cast<std::streamsize>(text.size()));
+    for (const TensorSpec& t : tensors) {
+      out.write(reinterpret_cast<const char*>(t.data.data()),
+                static_cast<std::streamsize>(t.data.size() * sizeof(float)));
+    }
+  }
+
+  llm::speech::Wave wave;
+  wave.sample_rate = llm::whisper::kSampleRate;
+  wave.samples.assign(640, 0.f);
+  {
+    const auto model = llm::whisper::Model::load(ctx, dir);
+    CHECK(model->transcribe(wave) == "ok");
+  }
+
+  // Replace safetensors with a WSP1 model.bin and verify it loads and transcribes identically.
+  std::filesystem::remove(dir / "model.safetensors");
+  {
+    std::ofstream out(dir / "model.bin", std::ios::binary);
+    CHECK(static_cast<bool>(out));
+    auto put_u32 = [&](uint32_t v) {
+      unsigned char b[4] = {static_cast<unsigned char>(v), static_cast<unsigned char>(v >> 8),
+                            static_cast<unsigned char>(v >> 16), static_cast<unsigned char>(v >> 24)};
+      out.write(reinterpret_cast<char*>(b), 4);
+    };
+    auto put_i32 = [&](int v) { put_u32(static_cast<uint32_t>(v)); };
+    auto put_f32 = [&](float v) {
+      uint32_t bits = 0;
+      std::memcpy(&bits, &v, 4);
+      put_u32(bits);
+    };
+    put_u32(0x31505357u);  // WSP1
+    put_u32(1u);
+    put_i32(4);
+    put_i32(1);
+    put_i32(1);
+    put_i32(2);
+    put_i32(2);
+    put_i32(8);
+    put_i32(8);
+    put_i32(4);
+    put_i32(2);
+    put_i32(8);
+    put_i32(9);
+    put_f32(1e-5f);
+    put_u32(0u);
+    put_u32(static_cast<uint32_t>(tensors.size()));
+    for (const TensorSpec& t : tensors) {
+      const std::string name = t.name.compare(0, 6, "model.") == 0 ? t.name.substr(6) : t.name;
+      put_u32(static_cast<uint32_t>(name.size()));
+      out.write(name.data(), static_cast<std::streamsize>(name.size()));
+      put_u32(static_cast<uint32_t>(t.shape.size()));
+      for (int d : t.shape) put_i32(d);
+      put_u32(0u);
+      out.write(reinterpret_cast<const char*>(t.data.data()),
+                static_cast<std::streamsize>(t.data.size() * sizeof(float)));
+    }
+  }
+  {
+    const auto model = llm::whisper::Model::load(ctx, dir);
+    CHECK(model->transcribe(wave) == "ok");
+  }
+  std::filesystem::remove_all(dir);
+}
+
 }  // namespace
 
 void run_whisper_tests() {
   test_mel();
   nn::Context ctx;
   llm::whisper::self_test(ctx);
+  test_no_k_bias_and_wsp1(ctx);
   test_reject(ctx);
 }

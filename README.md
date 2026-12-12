@@ -230,7 +230,7 @@ tiny fits in 12 GB. Suggested batches are `(8, 512)` and `(16, 256)`. small is t
 
 ## Whisper
 
-`whisper::Model::load` reads a Hugging Face Whisper directory: `config.json`, `tokenizer.json`, and `model.safetensors` or `model.safetensors.index.json`. Audio is resampled to 16 kHz. Each window is `160 * 2 * max_source_positions` samples, zero-padded, and turned into log-mel features with a 400-point FFT and hop 160. Decoding is greedy. A leading space on the transcript is removed. The walkthrough is [examples/whisper.md](examples/whisper.md).
+`whisper::Model::load` reads either a directory converted by `hf import` (`config.json`, `tokenizer.json`, and `WSP1` `model.bin`) or a Hugging Face Whisper snapshot directory (`config.json`, `tokenizer.json`, and `model.safetensors` or `model.safetensors.index.json`). Audio is resampled to 16 kHz. Each window is `160 * 2 * max_source_positions` samples, zero-padded, and turned into log-mel features with a 400-point FFT and hop 160. Decoding is greedy. A leading space on the transcript is removed. The walkthrough is [examples/whisper.md](examples/whisper.md).
 
 ## Pipe
 

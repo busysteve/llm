@@ -184,7 +184,10 @@ cmake --build build -j --target \
   finetune \
   reinforce \
   gguf \
-  hf
+  hf \
+  voice \
+  pipe \
+  whisper
 ./build/llm_tests
 ./build/train_tiny
 #time ./build/train_data --files books.txt --out llama.mod --preset llama-small --vocab 2048 --seq-len 256 --batch 6 --steps 5000 --prompt "moral goodness is"
