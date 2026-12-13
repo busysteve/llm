@@ -60,7 +60,8 @@ void usage() {
       "  --repeat-penalty FLOAT  repetition penalty\n"
       "  --seed N                RNG seed (default 1)\n"
       "  --from HOST PORT        listen on TCP and read UTF-8 text from one connection\n"
-      "  --to HOST PORT          connect over TCP and write audio output\n",
+      "  --to HOST PORT          connect over TCP and write audio output\n"
+      "  --keep-open             keep TCP listener open and reconnect --to automatically\n",
       stderr);
 }
 
@@ -327,11 +328,11 @@ class StreamTextBuffer {
   std::string buf_;
 };
 
-void write_raw_s16le(int fd, const llm::speech::Wave& wave) {
+void write_raw_s16le(tcp_stream::OutputWriter& out, const llm::speech::Wave& wave) {
   if (wave.samples.empty()) return;
   const std::vector<unsigned char> encoded = llm::speech::wav_bytes(wave);
   if (encoded.size() < 44u) throw std::runtime_error("wav");
-  tcp_stream::write_full(fd, encoded.data() + 44u, encoded.size() - 44u);
+  out.write_full(encoded.data() + 44u, encoded.size() - 44u);
 }
 
 std::filesystem::path resolve_model(const std::filesystem::path& path) {
@@ -507,6 +508,7 @@ int main(int argc, char** argv) {
     std::optional<std::filesystem::path> out_file;
     std::optional<tcp_stream::Endpoint> from;
     std::optional<tcp_stream::Endpoint> to;
+    bool keep_open = false;
     std::string speaker;
     std::string language = "english";
     std::string instruct;
@@ -574,6 +576,8 @@ int main(int argc, char** argv) {
         const std::string host = need(i, argc, argv);
         const std::string port = need(i, argc, argv);
         to = tcp_stream::make_endpoint(host, port, "connect");
+      } else if (flag == "--keep-open") {
+        keep_open = true;
       } else if (!flag.empty() && flag[0] == '-') {
         throw std::runtime_error(flag);
       } else if (text_arg) {
@@ -589,6 +593,8 @@ int main(int argc, char** argv) {
     if (out_file && wav_stdout) throw std::runtime_error("--wav");
     if (from && text_arg) throw std::runtime_error("--from");
     if (to && out_file) throw std::runtime_error("--to");
+    if (keep_open && !from && !to) throw std::runtime_error("--keep-open");
+    if (keep_open && (out_file || wav_stdout)) throw std::runtime_error("--keep-open");
 
     nn::Context ctx;
     std::unique_ptr<llm::qwen3_tts::Model> qwen_tts;
@@ -636,7 +642,10 @@ int main(int argc, char** argv) {
       if (model_cfg.vocab_size < llm::speech::kVocab) throw std::runtime_error("vocab");
     }
 
-    tcp_stream::StreamEnds ends = tcp_stream::open_ends(from, to);
+    tcp_stream::OwnedFd listener;
+    if (from) listener = tcp_stream::listen_tcp(from->host, from->port);
+    tcp_stream::OutputWriter out(to, keep_open);
+    out.connect_initial();
 
     std::mt19937 rng(static_cast<uint32_t>(seed));
     const size_t pause_samples =
@@ -661,11 +670,39 @@ int main(int argc, char** argv) {
           llm::speech::Wave gap;
           gap.sample_rate = out_sample_rate;
           gap.samples.assign(pause_samples, 0.f);
-          write_raw_s16le(ends.out_fd, gap);
+          write_raw_s16le(out, gap);
         }
-        write_raw_s16le(ends.out_fd, wave);
+        write_raw_s16le(out, wave);
       }
       emitted_any = true;
+    };
+
+    auto process_fd = [&](int in_fd) {
+      if (stream_buffer) {
+        StreamTextBuffer buffer(stream_buffer_size, /*allow_quit=*/true);
+        char raw[4096];
+        while (!buffer.stopped()) {
+          ssize_t n;
+          do {
+            n = ::read(in_fd, raw, sizeof(raw));
+          } while (n < 0 && errno == EINTR);
+          if (n < 0) throw std::runtime_error("io");
+          if (n == 0) break;
+          for (const std::string& frag : buffer.push(std::string_view(raw, static_cast<size_t>(n)))) {
+            speak_one(frag);
+          }
+        }
+        for (const std::string& frag : buffer.flush()) {
+          speak_one(frag);
+        }
+      } else {
+        tcp_stream::for_each_line(in_fd, [&](const std::string& line) {
+          if (line == "/quit") return false;
+          if (line.empty()) return true;
+          speak_one(line);
+          return true;
+        });
+      }
     };
 
     if (text_arg) {
@@ -680,37 +717,25 @@ int main(int argc, char** argv) {
       } else {
         speak_one(*text_arg);
       }
-    } else if (stream_buffer) {
-      StreamTextBuffer buffer(stream_buffer_size, /*allow_quit=*/true);
-      char raw[4096];
-      while (!buffer.stopped()) {
-        ssize_t n;
-        do {
-          n = ::read(ends.in_fd, raw, sizeof(raw));
-        } while (n < 0 && errno == EINTR);
-        if (n < 0) throw std::runtime_error("io");
-        if (n == 0) break;
-        for (const std::string& frag : buffer.push(std::string_view(raw, static_cast<size_t>(n)))) {
-          speak_one(frag);
+    } else if (from) {
+      do {
+        tcp_stream::OwnedFd client = tcp_stream::accept_one(listener.get());
+        try {
+          process_fd(client.get());
+        } catch (const std::exception& error) {
+          if (!keep_open) throw;
+          std::fprintf(stderr, "speech: %s\n", error.what());
         }
-      }
-      for (const std::string& frag : buffer.flush()) {
-        speak_one(frag);
-      }
+      } while (keep_open);
     } else {
-      tcp_stream::for_each_line(ends.in_fd, [&](const std::string& line) {
-        if (line == "/quit") return false;
-        if (line.empty()) return true;
-        speak_one(line);
-        return true;
-      });
+      process_fd(STDIN_FILENO);
     }
 
     if (out_file) {
       llm::speech::write_wav(*out_file, combined);
     } else if (wav_stdout) {
       const std::vector<unsigned char> bytes = llm::speech::wav_bytes(combined);
-      tcp_stream::write_full(ends.out_fd, bytes.data(), bytes.size());
+      out.write_full(bytes.data(), bytes.size());
     }
     return 0;
   } catch (const std::exception& error) {

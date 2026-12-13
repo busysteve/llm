@@ -38,6 +38,7 @@ struct Options {
   llm::ChatWrap wrap = llm::ChatWrap::Dialogue;
   std::optional<tcp_stream::Endpoint> from;
   std::optional<tcp_stream::Endpoint> to;
+  bool keep_open = false;
 };
 
 void usage() {
@@ -71,10 +72,12 @@ void usage() {
       "  --thinking on|off              Qwen3 thinking mode (default on)\n"
       "  --from HOST PORT               listen on TCP and read lines from one connection\n"
       "  --to HOST PORT                 connect over TCP and write reply lines\n"
+      "  --keep-open                    keep TCP listener open and reconnect --to automatically\n"
       "\n"
       "--from and --to stream raw newline-delimited UTF-8 lines (no you>/model>\n"
       "prefixes on the TCP stream). With both, chat listens, connects downstream,\n"
-      "then accepts.\n"
+      "then accepts. With --keep-open, chat stays up across client disconnects and\n"
+      "automatically reconnects to --to.\n"
       "\n"
       "The prompt is the transcript, then \"User: \", the line, a newline, and\n"
       "\"Assistant:\". Older turns drop off the front while the encoded prompt plus\n"
@@ -172,6 +175,8 @@ Options parse(int argc, char** argv) {
       const std::string host = need(i, argc, argv);
       const std::string port = need(i, argc, argv);
       opt.to = tcp_stream::make_endpoint(host, port, "connect");
+    } else if (flag == "--keep-open") {
+      opt.keep_open = true;
     } else throw std::runtime_error(argv[i]);
   }
   if (help) {
@@ -183,6 +188,8 @@ Options parse(int argc, char** argv) {
     throw std::runtime_error("model");
   }
   if (opt.from && opt.once) throw std::runtime_error("--from");
+  if (opt.keep_open && !opt.from && !opt.to) throw std::runtime_error("--keep-open");
+  if (opt.keep_open && opt.once) throw std::runtime_error("--keep-open");
   if (opt.thinking && opt.wrap != llm::ChatWrap::Qwen3) throw std::runtime_error("thinking requires --template qwen3");
   if (opt.max_new_tokens < 1) throw std::runtime_error("max_new_tokens");
   if (opt.temperature < 0.f) throw std::runtime_error("temperature");
@@ -223,10 +230,8 @@ bool take_turn(const llm::Tokenizer& tok, llm::Generator& generator, llm::Genera
 void interact(const llm::Tokenizer& tok, llm::Generator& generator, llm::GenerateConfig cfg,
               std::mt19937& rng, int max_seq_len, llm::ChatWrap wrap, bool thinking,
               const std::optional<tcp_stream::Endpoint>& from, const std::optional<tcp_stream::Endpoint>& to,
-              const tcp_stream::StreamEnds& ends) {
-  std::vector<llm::ChatTurn> turns;
-
-  auto run_line = [&](const std::string& line, std::string& shown) {
+              bool keep_open, int listen_fd, tcp_stream::OutputWriter& out) {
+  auto run_line = [&](std::vector<llm::ChatTurn>& turns, const std::string& line, std::string& shown) {
     try {
       if (!take_turn(tok, generator, cfg, rng, turns, line, max_seq_len, wrap, thinking, shown)) {
         std::fprintf(stderr, "chat: max_seq_len\n");
@@ -240,21 +245,31 @@ void interact(const llm::Tokenizer& tok, llm::Generator& generator, llm::Generat
   };
 
   if (from) {
-    tcp_stream::for_each_line(ends.in_fd, [&](const std::string& line) {
-      if (line == "/quit") return false;
-      if (line == "/reset") {
-        turns.clear();
-        return true;
+    do {
+      tcp_stream::OwnedFd client = tcp_stream::accept_one(listen_fd);
+      std::vector<llm::ChatTurn> turns;
+      try {
+        tcp_stream::for_each_line(client.get(), [&](const std::string& line) {
+          if (line == "/quit") return false;
+          if (line == "/reset") {
+            turns.clear();
+            return true;
+          }
+          if (line.empty()) return true;
+          std::string shown;
+          if (!run_line(turns, line, shown)) return true;
+          out.write_line(shown);
+          return true;
+        });
+      } catch (const std::exception& error) {
+        if (!keep_open) throw;
+        std::fprintf(stderr, "chat: %s\n", error.what());
       }
-      if (line.empty()) return true;
-      std::string shown;
-      if (!run_line(line, shown)) return true;
-      tcp_stream::write_line(ends.out_fd, shown);
-      return true;
-    });
+    } while (keep_open);
     return;
   }
 
+  std::vector<llm::ChatTurn> turns;
   const bool show_prompt = !to || ::isatty(STDIN_FILENO) == 1;
   const bool show_local_reply = !to || (::isatty(STDIN_FILENO) == 1 && ::isatty(STDOUT_FILENO) == 1);
   for (;;) {
@@ -272,13 +287,13 @@ void interact(const llm::Tokenizer& tok, llm::Generator& generator, llm::Generat
     }
     if (line.empty()) continue;
     std::string shown;
-    if (!run_line(line, shown)) continue;
+    if (!run_line(turns, line, shown)) continue;
     if (show_local_reply) {
       std::printf("model> %s\n", shown.c_str());
       std::fflush(stdout);
     }
     if (to) {
-      tcp_stream::write_line(ends.out_fd, shown);
+      out.write_line(shown);
     }
   }
 }
@@ -316,7 +331,10 @@ int main(int argc, char** argv) {
     std::mt19937 rng(static_cast<uint32_t>(opt.seed));
 
     if (opt.once && opt.once->empty()) throw std::runtime_error("prompt");
-    tcp_stream::StreamEnds ends = tcp_stream::open_ends(opt.from, opt.to);
+    tcp_stream::OwnedFd listener;
+    if (opt.from) listener = tcp_stream::listen_tcp(opt.from->host, opt.from->port);
+    tcp_stream::OutputWriter out(opt.to, opt.keep_open);
+    out.connect_initial();
 
     if (opt.once) {
       std::vector<llm::ChatTurn> turns;
@@ -325,7 +343,7 @@ int main(int argc, char** argv) {
         throw std::runtime_error("max_seq_len");
       }
       if (opt.to) {
-        tcp_stream::write_line(ends.out_fd, shown);
+        out.write_line(shown);
       } else {
         std::printf("model> %s\n", shown.c_str());
         std::fflush(stdout);
@@ -333,7 +351,8 @@ int main(int argc, char** argv) {
       return 0;
     }
 
-    interact(*tok, generator, cfg, rng, max_seq_len, opt.wrap, thinking, opt.from, opt.to, ends);
+    interact(*tok, generator, cfg, rng, max_seq_len, opt.wrap, thinking, opt.from, opt.to, opt.keep_open,
+             listener.get(), out);
     return 0;
   } catch (const std::exception& error) {
     std::fprintf(stderr, "chat: %s\n", error.what());

@@ -39,17 +39,17 @@ printf "hi\nlo\n" | ./build/speech --model speech-run --pause-ms 200 | aplay -f 
 
 Pass `--stream-buffer [N]` (default `N = 200` bytes) to read arbitrarily long stdin streams (or a long `TEXT` argument) incrementally in bounded fragments instead of synthesizing an entire line at once. As input arrives, `speech` buffers up to `N` bytes and splits each fragment at the last sentence boundary (`.`, `!`, `?`, `。`, `！`, `？`), then clause punctuation (`,`, `;`, `:`, `，`, `；`, `：`, `、`), then whitespace, and finally a UTF-8 codepoint boundary so multi-byte characters are never cut mid-character. Newlines flush the current fragment (and `/quit` on its own line stops reading stdin). Each fragment is synthesized and written to stdout immediately, keeping memory bounded regardless of stream length. Combine with `--pause-ms N` to insert silence between fragments.
 
-## TCP/IP streaming (`--from` / `--to`)
+## TCP/IP streaming (`--from` / `--to` / `--keep-open`)
 
-Pass `--from HOST PORT` to listen on TCP and read UTF-8 text from one incoming connection (line-by-line or incrementally with `--stream-buffer`), and `--to HOST PORT` to connect over TCP and stream raw `s16le` PCM mono (or PCM16 WAV with `--wav`) instead of stdout. With both flags, `speech` loads its model, listens, connects downstream, then accepts:
+Pass `--from HOST PORT` to listen on TCP and read UTF-8 text from an incoming connection (line-by-line or incrementally with `--stream-buffer`), and `--to HOST PORT` to connect over TCP and stream raw `s16le` PCM mono (or PCM16 WAV with `--wav`) instead of stdout. With both flags, `speech` loads its model, listens, connects downstream, then accepts. Add `--keep-open` (incompatible with `--out` / `--wav`) to keep listening across client disconnects and automatically wait/reconnect when `--to` drops or restarts:
 
 ```bash
-# Receive streamed text over TCP and play 24 kHz PCM16 mono locally
-./build/speech --model voice.model --speaker ryan --stream-buffer 200 --from 0.0.0.0 9102 \
+# Receive streamed text over TCP persistently and play 24 kHz PCM16 mono locally
+./build/speech --model voice.model --speaker ryan --stream-buffer 200 --from 0.0.0.0 9102 --keep-open \
   | aplay -f S16_LE -r 24000 -c 1
 
-# Receive text on port 9102 and stream raw s16le audio to another host on port 9103
-./build/speech --model voice.model --speaker ryan --stream-buffer 200 --from 0.0.0.0 9102 --to 192.168.1.40 9103
+# Receive text on port 9102 and stream raw s16le audio persistently to another host on port 9103
+./build/speech --model voice.model --speaker ryan --stream-buffer 200 --from 0.0.0.0 9102 --to 192.168.1.40 9103 --keep-open
 ```
 
 ## Sampling

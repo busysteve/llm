@@ -165,18 +165,19 @@ Most presets use `max_seq_len` 1024. Every `gpt3-*` preset uses 2048. Every `ber
 | `--thinking on\|off` | on | Qwen3 thinking mode |
 | `--from HOST PORT` | | listen on TCP and read newline-delimited UTF-8 lines from one connection |
 | `--to HOST PORT` | | connect over TCP and write raw UTF-8 reply lines (no `model>` prefix) |
+| `--keep-open` | | keep `--from` listener open across disconnects and reconnect `--to` automatically |
 
-## TCP/IP streaming (`--from` / `--to`)
+## TCP/IP streaming (`--from` / `--to` / `--keep-open`)
 
-`--from HOST PORT` listens for one incoming TCP connection and reads newline-delimited UTF-8 prompts (`/reset` clears the transcript, `/quit` closes the session). `--to HOST PORT` connects over TCP and writes raw UTF-8 reply lines without `you>` or `model>` prefixes on the socket. With both flags, `chat` loads its model, listens, connects downstream, then accepts:
+`--from HOST PORT` listens for an incoming TCP connection and reads newline-delimited UTF-8 prompts (`/reset` clears the transcript, `/quit` closes the session). `--to HOST PORT` connects over TCP and writes raw UTF-8 reply lines without `you>` or `model>` prefixes on the socket. With both flags, `chat` loads its model, listens, connects downstream, then accepts. Add `--keep-open` so `chat` accepts new connections after a client disconnects (with a fresh transcript) and waits or reconnects automatically if `--to` is unavailable or restarts:
 
 ```bash
-# Start speech listener first, then chat in the middle, then whisper upstream
-./build/speech --model voice.model --speaker ryan --stream-buffer 200 --from 0.0.0.0 9102 \
+# With --keep-open, stages can be started or restarted in any order
+./build/speech --model voice.model --speaker ryan --stream-buffer 200 --from 0.0.0.0 9102 --keep-open \
   | aplay -f S16_LE -r 24000 -c 1
-./build/chat --model qwen.model --template qwen3 --thinking off --from 0.0.0.0 9101 --to 127.0.0.1 9102
+./build/chat --model qwen.model --template qwen3 --thinking off --from 0.0.0.0 9101 --to 127.0.0.1 9102 --keep-open
 arecord -f S16_LE -r 16000 -c 1 -t raw \
-  | ./build/whisper --model whisper.model --stream --to 127.0.0.1 9101
+  | ./build/whisper --model whisper.model --stream --to 127.0.0.1 9101 --keep-open
 ```
 
 ## When it fails
