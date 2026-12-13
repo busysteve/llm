@@ -1,6 +1,6 @@
 # How to train from a list of books
 
-`train_data` is the file-list example in [`train_data.cpp`](train_data.cpp). It reads a list of text files, or every regular file under a directory, and trains a preset transformer with either a newly trained byte-level BPE tokenizer or a Qwen2.5 tokenizer. It writes the tokenizer and the checkpoint, then loads both and prints a continuation. A `bert-*` preset trains masked tokens and does not print a continuation. `--early-stop` can hold out whole files and stop when that validation loss stops falling. `--min-loss` can stop when a step's training loss reaches a threshold. SIGINT or SIGTERM saves the current step, `--resume` continues that same run, `--lr-new` with `--resume` starts a new learning-rate schedule at step 1, `--reuse-tokens` starts a new model on the saved tokens, and `--tokenize-only` writes that tokenizer and token file and exits before the model. `--dir` recurses a directory instead of `--files`. `--stdin` reads one document from standard input instead of `--files` or `--dir`. It is a separate program from `llm_tests`.
+`train_data` is the file-list example in [`train_data.cpp`](train_data.cpp). It reads a list of text files, or every regular file under a directory, and trains a preset transformer with either a newly trained byte-level BPE tokenizer or a Qwen2.5/Qwen4 tokenizer. It writes the tokenizer and the checkpoint, then loads both and prints a continuation. A `bert-*` preset trains masked tokens and does not print a continuation. `--early-stop` can hold out whole files and stop when that validation loss stops falling. `--min-loss` can stop when a step's training loss reaches a threshold. SIGINT or SIGTERM saves the current step, `--resume` continues that same run, `--lr-new` with `--resume` starts a new learning-rate schedule at step 1, `--reuse-tokens` starts a new model on the saved tokens, and `--tokenize-only` writes that tokenizer and token file and exits before the model. `--dir` recurses a directory instead of `--files`. `--stdin` reads one document from standard input instead of `--files` or `--dir`. It is a separate program from `llm_tests`.
 
 Build from the repository root. Requirements are in the [README](../README.md).
 
@@ -112,16 +112,18 @@ encoder: masked lm, mask token <pad id>
 
 The pad id is the mask. `encode` does not insert it. About 15% of positions are trained: 80% become that id, 10% become a random id, and 10% keep the original token. `chat` loads the checkpoint and continues a `User:` / `Assistant:` transcript by scoring that id with `forward`. [train_bert_chat](train_bert_chat.md) is the short in-process run of the same objective.
 
-## Qwen2.5 tokenizer
+## Qwen2.5 and Qwen4 tokenizers
 
 ```bash
 ./build/train_data --files books.txt --out qwen25-tokens \
   --tokenizer qwen2.5 --tokenizer-dir qwen25-hf --tokenize-only
+./build/train_data --files books.txt --out qwen4-tokens \
+  --tokenizer qwen4 --tokenizer-dir qwen4-hf --tokenize-only
 ```
 
-The command reads the Hugging Face tokenizer files from `qwen25-hf` by default. See [the pinned Qwen snapshot](hf.md#run-qwen-from-a-pinned-snapshot) for the source files. It preserves the token IDs and uses the tokenizer's vocabulary size for the model. Omit `--vocab` or set it to that size. `--preset` still selects the architecture and `train_data` initializes new weights.
+The command reads the Hugging Face tokenizer files from `qwen25-hf` (for `qwen2.5`) or `qwen4-hf` (for `qwen4`) by default. See [the pinned Qwen snapshot](hf.md#run-qwen-from-a-pinned-snapshot) for the source files. It preserves the token IDs and uses the tokenizer's vocabulary size for the model. Omit `--vocab` or set it to that size. `--preset` still selects the architecture and `train_data` initializes new weights.
 
-Use an output directory without `tokenizer.bpe`. The command copies `tokenizer.json` and its companion files into `--out`. Later `--reuse-tokens` and `--resume` runs load those files directly from `--out`.
+Use an output directory without `tokenizer.bpe`. The command copies `tiktoken.model` or `tokenizer.json` and its companion files into `--out`. Later `--reuse-tokens` and `--resume` runs load those files directly from `--out`.
 
 ## Files written
 
@@ -130,7 +132,7 @@ Use an output directory without `tokenizer.bpe`. The command copies `tokenizer.j
 | File | Contents |
 |---|---|
 | `tokenizer.bpe` | byte-level BPE, magic `LPB1` |
-| `tokenizer.json` and companion files | Hugging Face tokenizer when using `--tokenizer qwen2.5` |
+| `tiktoken.model` or `tokenizer.json` and companion files | Hugging Face tokenizer when using `--tokenizer qwen2.5` or `--tokenizer qwen4` |
 | `tokens.bin` | token ids, int32 little-endian |
 | `tokens.meta` | vocab size and length for `TextDataset` |
 | `model.bin` | version-2 façade checkpoint, version 4 for a `qwen-*` preset, version 6 for a `bert-*` preset, or version 8 for a projection-bias block, including AdamW moments |

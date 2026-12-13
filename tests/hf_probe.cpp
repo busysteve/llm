@@ -1,4 +1,5 @@
 #include "llm/chat_template.hpp"
+#include "llm/qwen4.hpp"
 #include "llm/tokenizer.hpp"
 #include "nn/index_tensor.hpp"
 #include "nn/transformer.hpp"
@@ -23,6 +24,27 @@ void score(const std::filesystem::path& dir, const llm::Tokenizer& tok, int prom
 #ifdef LLM_NN_ACTIVATION_DTYPE
   ctx.set_activation_dtype(nn::DType::Float32);
 #endif
+  if (llm::qwen4::is_qwen4_directory(dir)) {
+    auto model = llm::qwen4::Model::load(ctx, dir);
+    tok.unavailable_ids(model->vocab_size());
+    std::vector<int32_t> ids;
+    for (int32_t id; std::cin >> id;) {
+      if (!tok.has_token(id)) throw std::invalid_argument("token id");
+      ids.push_back(id);
+    }
+    if (!std::cin.eof() || prompt_len < 1 || static_cast<size_t>(prompt_len) > ids.size() ||
+        ids.size() > static_cast<size_t>(model->max_seq_len())) {
+      throw std::invalid_argument("prompt length");
+    }
+    auto state = model->create_state();
+    std::vector<int32_t> prompt(ids.begin(), ids.begin() + prompt_len);
+    std::cout << std::setprecision(std::numeric_limits<float>::max_digits10);
+    write_row(model->prefill(prompt, *state));
+    for (size_t i = static_cast<size_t>(prompt_len); i < ids.size(); ++i) {
+      write_row(model->decode_step(ids[i], *state));
+    }
+    return;
+  }
   auto loaded = nn::Transformer::load(ctx, dir / "model.bin", nn::LoadMode::Inference);
   auto& model = loaded.model;
   const auto& cfg = std::get<nn::TransformerConfig>(model.network().config());
@@ -65,13 +87,15 @@ int run_hf_probe(int argc, char** argv) {
       write_row(tok->encode(argv[2]));
     } else if (mode == "chat" && (argc == 5 || argc == 7)) {
       const std::string_view family = argv[2];
-      if (family != "qwen3" && family != "qwen2.5") throw std::invalid_argument("family");
+      if (family != "qwen4" && family != "qwen3" && family != "qwen2.5") throw std::invalid_argument("family");
       const std::string_view thinking = argv[3];
       if (thinking != "on" && thinking != "off") throw std::invalid_argument("thinking");
-      const auto wrap = family == "qwen3" ? llm::ChatWrap::Qwen3 : llm::ChatWrap::Qwen25;
+      const auto wrap = family == "qwen4"   ? llm::ChatWrap::Qwen4
+                        : family == "qwen3" ? llm::ChatWrap::Qwen3
+                                            : llm::ChatWrap::Qwen25;
       std::vector<llm::ChatTurn> turns;
       if (argc == 7) turns.push_back({argv[5], argv[6]});
-      write_row(tok->encode(llm::chat_prompt(turns, argv[4], wrap, thinking == "on")));
+      write_row(llm::chat_prompt_ids(*tok, turns, argv[4], wrap, thinking == "on"));
     } else if (mode == "stops" && argc == 2) {
       const auto stops = tok->stop_ids();
       if (!stops.empty()) write_row(stops);

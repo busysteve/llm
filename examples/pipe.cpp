@@ -1,6 +1,7 @@
 #include "llm/chat_template.hpp"
 #include "llm/generate.hpp"
 #include "llm/qwen3_tts.hpp"
+#include "llm/qwen4.hpp"
 #include "llm/speech.hpp"
 #include "llm/tokenizer.hpp"
 #include "llm/whisper.hpp"
@@ -132,8 +133,9 @@ void usage() {
       "  --seed N\n"
       "  --plain\n"
       "  --chatml\n"
-      "  --template qwen|qwen2.5|qwen3\n"
+      "  --template qwen|qwen2.5|qwen3|qwen4\n"
       "  --thinking on|off\n"
+      "  --reasoning-effort xhigh|high|low|off\n"
       "  --rate N\n"
       "  --from HOST PORT\n"
       "  --to HOST PORT\n",
@@ -485,6 +487,7 @@ struct ModelOpt {
   float repetition_penalty = 1.f;
   int seed = 1;
   std::optional<bool> thinking;
+  std::string reasoning_effort;
   llm::ChatWrap wrap = llm::ChatWrap::Dialogue;
   std::optional<Endpoint> from;
   std::optional<Endpoint> to;
@@ -578,15 +581,31 @@ ModelOpt parse_model(int argc, char** argv, bool speech, int default_tokens) {
       if (name == "qwen") opt.wrap = llm::ChatWrap::Qwen;
       else if (name == "qwen2.5") opt.wrap = llm::ChatWrap::Qwen25;
       else if (name == "qwen3") opt.wrap = llm::ChatWrap::Qwen3;
+      else if (name == "qwen4") opt.wrap = llm::ChatWrap::Qwen4;
       else throw std::runtime_error("template");
     } else if (!speech && flag == "--thinking") {
       const std::string value = need(i, argc, argv);
       if (value != "on" && value != "off") throw std::runtime_error("thinking");
       opt.thinking = value == "on";
+    } else if (!speech && flag == "--reasoning-effort") {
+      const std::string value = need(i, argc, argv);
+      if (value != "xhigh" && value != "high" && value != "low" && value != "off") {
+        throw std::runtime_error("reasoning_effort");
+      }
+      opt.reasoning_effort = value;
     } else throw std::runtime_error(argv[i]);
   }
   if (!saw_model || opt.model.empty()) missing_args();
-  if (opt.thinking && opt.wrap != llm::ChatWrap::Qwen3) throw std::runtime_error("thinking");
+  if (opt.thinking && opt.wrap != llm::ChatWrap::Qwen3 && opt.wrap != llm::ChatWrap::Qwen4) {
+    throw std::runtime_error("thinking");
+  }
+  if (!opt.reasoning_effort.empty() && opt.wrap != llm::ChatWrap::Qwen4) {
+    throw std::runtime_error("reasoning_effort");
+  }
+  if (opt.thinking && !opt.reasoning_effort.empty()) {
+    if (*opt.thinking && opt.reasoning_effort == "off") throw std::runtime_error("thinking");
+    if (!*opt.thinking && opt.reasoning_effort != "off") throw std::runtime_error("thinking");
+  }
   check_sample(opt);
   return opt;
 }
@@ -685,26 +704,42 @@ int run_stt(int argc, char** argv) {
   return 0;
 }
 
-bool exceeds_context(const llm::Tokenizer& tok, std::string_view prompt, const llm::GenerateConfig& cfg,
+struct PipeTextEngine {
+  llm::Generator* dense = nullptr;
+  const llm::qwen4::Model* qwen4 = nullptr;
+  const llm::Tokenizer* tok = nullptr;
+
+  std::string generate(const std::vector<llm::ChatTurn>& turns, std::string_view line, llm::ChatWrap wrap,
+                       bool thinking, std::string_view effort, const llm::GenerateConfig& cfg,
+                       std::mt19937& rng) const {
+    if (qwen4) {
+      const std::vector<int32_t> ids =
+          llm::chat_prompt_ids(*tok, turns, line, wrap, thinking, effort, cfg.encode_options);
+      return qwen4->generate_ids(*tok, ids, cfg, rng);
+    }
+    return dense->generate(llm::chat_prompt(turns, line, wrap, thinking, effort), cfg, rng);
+  }
+};
+
+bool exceeds_context(const llm::Tokenizer& tok, const std::vector<llm::ChatTurn>& turns, std::string_view line,
+                     llm::ChatWrap wrap, bool thinking, std::string_view effort, const llm::GenerateConfig& cfg,
                      int max_seq_len) {
   if (cfg.max_new_tokens < 1 || max_seq_len < 1) return false;
-  const auto options = cfg.encode_options.value_or(llm::EncodeOptions{tok.add_bos_default(), tok.add_eos_default()});
-  return tok.encode(prompt, options).size() + static_cast<size_t>(cfg.max_new_tokens) >
-         static_cast<size_t>(max_seq_len);
+  const std::vector<int32_t> ids =
+      llm::chat_prompt_ids(tok, turns, line, wrap, thinking, effort, cfg.encode_options);
+  return ids.size() + static_cast<size_t>(cfg.max_new_tokens) > static_cast<size_t>(max_seq_len);
 }
 
-bool take_turn(const llm::Tokenizer& tok, llm::Generator& generator, const llm::GenerateConfig& cfg,
+bool take_turn(const llm::Tokenizer& tok, const PipeTextEngine& engine, const llm::GenerateConfig& cfg,
                std::mt19937& rng, std::vector<llm::ChatTurn>& turns, const std::string& line, int max_seq_len,
-               llm::ChatWrap wrap, bool thinking, std::string& shown) {
+               llm::ChatWrap wrap, bool thinking, std::string_view effort, std::string& shown) {
   std::vector<llm::ChatTurn> kept = turns;
-  std::string prompt;
   for (;;) {
-    prompt = llm::chat_prompt(kept, line, wrap, thinking);
-    if (!exceeds_context(tok, prompt, cfg, max_seq_len)) break;
+    if (!exceeds_context(tok, kept, line, wrap, thinking, effort, cfg, max_seq_len)) break;
     if (kept.empty()) return false;
     kept.erase(kept.begin());
   }
-  std::string reply = generator.generate(prompt, cfg, rng);
+  std::string reply = engine.generate(kept, line, wrap, thinking, effort, cfg, rng);
   reply = llm::chat_cut_reply(std::move(reply), wrap);
   turns = std::move(kept);
   turns.push_back(llm::ChatTurn{line, reply});
@@ -721,12 +756,26 @@ void show_reply(FILE* talk, std::string_view shown) {
 
 int run_text(int argc, char** argv) {
   const ModelOpt opt = parse_model(argc, argv, false, 128);
-  const std::filesystem::path path = model_file(opt.model);
   const auto tok = llm::Tokenizer::load_directory(opt.model);
   nn::Context ctx;
-  nn::Transformer::Loaded loaded = nn::Transformer::load(ctx, path, nn::LoadMode::Inference);
-  const nn::TransformerConfig& config = std::get<nn::TransformerConfig>(loaded.model.network().config());
-  llm::Generator generator(ctx, loaded.model, *tok);
+  std::unique_ptr<nn::Transformer::Loaded> loaded;
+  std::unique_ptr<llm::Generator> generator;
+  std::unique_ptr<llm::qwen4::Model> qwen4_model;
+  PipeTextEngine engine;
+  engine.tok = tok.get();
+  int max_seq_len = 0;
+  if (llm::qwen4::is_qwen4_directory(opt.model)) {
+    qwen4_model = llm::qwen4::Model::load(ctx, opt.model);
+    engine.qwen4 = qwen4_model.get();
+    max_seq_len = qwen4_model->max_seq_len();
+  } else {
+    const std::filesystem::path path = model_file(opt.model);
+    loaded = std::make_unique<nn::Transformer::Loaded>(nn::Transformer::load(ctx, path, nn::LoadMode::Inference));
+    const nn::TransformerConfig& config = std::get<nn::TransformerConfig>(loaded->model.network().config());
+    generator = std::make_unique<llm::Generator>(ctx, loaded->model, *tok);
+    engine.dense = generator.get();
+    max_seq_len = config.max_seq_len;
+  }
   llm::GenerateConfig cfg;
   cfg.max_new_tokens = opt.max_new_tokens;
   cfg.temperature = opt.temperature;
@@ -743,7 +792,8 @@ int run_text(int argc, char** argv) {
 
   auto reply_to = [&](const std::string& line, std::string& shown) {
     try {
-      if (!take_turn(*tok, generator, cfg, rng, turns, line, config.max_seq_len, opt.wrap, thinking, shown)) {
+      if (!take_turn(*tok, engine, cfg, rng, turns, line, max_seq_len, opt.wrap, thinking, opt.reasoning_effort,
+                     shown)) {
         std::fprintf(stderr, "pipe: max_seq_len\n");
         return false;
       }

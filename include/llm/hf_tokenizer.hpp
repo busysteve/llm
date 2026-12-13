@@ -11,9 +11,9 @@
 
 namespace llm {
 
-// Byte-level BPE from a Hugging Face directory: tokenizer.json, and when present
-// tokenizer_config.json and generation_config.json. Ids stay in file order.
-// Tokenizer::load still reads LPB1 only.
+// Byte-level BPE from a Hugging Face directory: tokenizer.json or tiktoken.model,
+// and when present tokenizer_config.json and generation_config.json. Ids stay in
+// file order. Tokenizer::load still reads LPB1 only.
 class HfTokenizer : public Tokenizer {
  public:
   static std::unique_ptr<HfTokenizer> load(const std::filesystem::path& dir);
@@ -53,11 +53,13 @@ class HfTokenizer : public Tokenizer {
   std::optional<Hit> match_special(std::string_view text, size_t at) const;
   void encode_gap(std::string_view gap, std::vector<int32_t>& ids) const;
   std::vector<int32_t> bpe_piece(std::string_view piece) const;
+  std::vector<int32_t> tiktoken_piece(std::string_view piece) const;
 
   int vocab_size_ = 0;
   int32_t bos_id_ = -1;
   int32_t eos_id_ = -1;
   int32_t pad_id_ = -1;
+  bool is_tiktoken_ = false;
   bool normalize_nfc_ = false;
   bool add_bos_ = false;
   bool add_eos_ = false;
@@ -68,6 +70,7 @@ class HfTokenizer : public Tokenizer {
   Pretok pretok_ = Pretok::Gpt2;
   std::vector<int32_t> stop_ids_;
   std::unordered_map<std::string, int32_t> vocab_;
+  std::unordered_map<std::string, int32_t> tiktoken_ranks_;
   std::vector<std::string> id_to_token_;
   std::vector<char> is_added_;
   int32_t byte_syms_[256] = {};

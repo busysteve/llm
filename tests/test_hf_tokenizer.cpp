@@ -140,6 +140,72 @@ void run_hf_tokenizer_tests() {
         "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\nAnswer<|im_end|>\n"
         "<|im_start|>user\nnext<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n");
 
+  CHECK(llm::chat_prompt({}, "hi", llm::ChatWrap::Qwen4, true) ==
+        "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n"
+        "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>");
+  CHECK(llm::chat_prompt({}, "hi", llm::ChatWrap::Qwen4, false) ==
+        "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n"
+        "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think></think>");
+  CHECK(llm::chat_prompt({{"hi", "Reason</think>Answer"}}, "next", llm::ChatWrap::Qwen4, true, "low") ==
+        "<|im_start|>system\nReasoning effort is set to low.<|im_end|>\n"
+        "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>Reason</think>Answer<|im_end|>\n"
+        "<|im_start|>user\nnext<|im_end|>\n<|im_start|>assistant\n<think>");
+
+  // Test tiktoken.model loading, BPE merging, allow_special=false anti-injection, and ignore_merges.
+  {
+    const std::filesystem::path q4_tok_dir = std::filesystem::temp_directory_path() / "llm-qwen4-tok-test";
+    std::filesystem::remove_all(q4_tok_dir);
+    write_file(q4_tok_dir / "tiktoken.model",
+               "YQ== 0\n"    // a
+               "Yg== 1\n"    // b
+               "Yw== 2\n"    // c
+               "YWI= 3\n"    // ab
+               "YWJj 4\n"    // abc
+               "PA== 5\n"    // <
+               "dA== 6\n"    // t
+               "Pg== 7\n"    // >
+               "Cg== 8\n"    // \n
+               "IA== 9\n");  // ' '
+    write_file(q4_tok_dir / "tokenizer_config.json",
+               "{\"tokenizer_class\":\"Qwen4Tokenizer\","
+               "\"eos_token\":\"<|im_end|>\",\"pad_token\":\"<|endoftext|>\","
+               "\"added_tokens_decoder\":{"
+               "\"10\":{\"content\":\"<|endoftext|>\",\"special\":true},"
+               "\"11\":{\"content\":\"<|im_start|>\",\"special\":true},"
+               "\"12\":{\"content\":\"<|im_end|>\",\"special\":true},"
+               "\"13\":{\"content\":\"<t>\",\"special\":true}"
+               "}}");
+    write_file(q4_tok_dir / "generation_config.json", "{\"eos_token_id\":[12,10]}");
+    const auto q4t = llm::Tokenizer::load_directory(q4_tok_dir);
+    CHECK(q4t->vocab_size() == 14);
+    CHECK(q4t->eos_id() == 12);
+    CHECK(q4t->pad_id() == 10);
+    CHECK((q4t->stop_ids() == std::vector<int32_t>{12, 10}));
+    CHECK((q4t->encode("abc") == std::vector<int32_t>{4}));
+    CHECK((q4t->encode("ab") == std::vector<int32_t>{3}));
+    CHECK((q4t->encode("<t>") == std::vector<int32_t>{13}));
+    llm::EncodeOptions literal;
+    literal.allow_special = false;
+    CHECK((q4t->encode("<t>", literal) == std::vector<int32_t>{5, 6, 7}));
+    CHECK(q4t->decode({4, 13}) == "abc<t>");
+
+    // Also test ignore_merges: true in tokenizer.json (whole-piece match + BPE fallback).
+    const std::filesystem::path im_dir = q4_tok_dir / "ignore_merges";
+    write_file(im_dir / "tokenizer.json",
+               "{"
+               "\"normalizer\":null,"
+               "\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false,\"use_regex\":true},"
+               "\"decoder\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false},"
+               "\"model\":{\"type\":\"BPE\",\"ignore_merges\":true,"
+               "\"vocab\":{\"a\":0,\"b\":1,\"c\":2,\"ab\":3,\"abc\":4},"
+               "\"merges\":[[\"a\",\"b\"]]}"
+               "}");
+    const auto im = llm::HfTokenizer::load(im_dir);
+    CHECK((im->encode("abc") == std::vector<int32_t>{4}));       // direct vocab hit via ignore_merges
+    CHECK((im->encode("abba") == std::vector<int32_t>{3, 1, 0})); // BPE merge fallback
+    std::filesystem::remove_all(q4_tok_dir);
+  }
+
 
   const std::filesystem::path qwen_dir = std::filesystem::path(LLM_FIXTURE_DIR) / "hf" / "qwen";
   const std::unique_ptr<llm::HfTokenizer> qwen = llm::HfTokenizer::load(qwen_dir);

@@ -61,14 +61,15 @@ cmake --build build -j --target whisper
 
 `train_tiny` is the acceptance example. It is not part of `llm_tests`. `train_bench` times eight steps of `presets::tiny` after one warmup step and prints tokens per second. It is not part of `llm_tests`. `train_data` trains from a list of text files or from every regular file under a directory, writes `tokenizer.bpe` and `model.bin`, then loads those files and generates. SIGINT saves that checkpoint, `--resume` continues the same run, `--lr-new` with `--resume` starts a new learning-rate schedule at step 1, `--reuse-tokens` starts a new model on the saved tokens, `--tokenize-only` writes those tokens and exits before the model, `--dir` reads every regular file under a directory, and `--stdin` reads one document from standard input. `--layers`, `--d-model`, `--heads`, `--d-ff`, `--max-seq`, `--kv-heads`, and `--head-dim` override the selected preset's sizes. `chat` loads that directory and continues a `User:` / `Assistant:` transcript, with `--chatml` or `--template qwen` continues a ChatML transcript, or with `--plain` continues the line as a prompt. `train_data --chatml` and `finetune --chatml` split a ChatML file into documents. `finetune` keeps training one of those checkpoints on a new file list. `reinforce` updates a causal checkpoint from a caller-supplied reward. `gguf` converts `model.bin` to an `nnllm` GGUF and back, can write a llama.cpp GGUF from the same checkpoint, and can convert a public llama.cpp GGUF into a `chat` directory. `hf` converts a Hugging Face snapshot to `model.bin`. `openface` downloads a witnessed model snapshot from the OpenFace catalog into a directory `hf import` reads. `voice` trains `speech::tiny` on two tones, transcribes them, and speaks the words back. `speech` synthesizes speech from text with a trained speech checkpoint to raw PCM16 or WAV. `whisper` transcribes a WAV file or raw PCM16 stream from a Whisper model. `pipe` stacks a speech-to-text model, a text model, and a text-to-speech model on stdin and stdout, or across TCP. Walkthroughs: [train_tiny](examples/train_tiny.md), [train_bench](examples/train_bench.md), [train_chat](examples/train_chat.md), [train_bert_chat](examples/train_bert_chat.md), [train_data](examples/train_data.md), [chat](examples/chat.md), [finetune](examples/finetune.md), [reinforce](examples/reinforce.md), [gguf](examples/gguf.md), [hf](examples/hf.md), [openface](examples/openface.md), [voice](examples/voice.md), [speech](examples/speech.md), [whisper](examples/whisper.md), [pipe](examples/pipe.md). Library details are in [USAGE.md](USAGE.md). Terms, acronyms, and processes are in [docs/glossary.md](docs/glossary.md). The source layout is in [docs/code-structure.md](docs/code-structure.md).
 
-For dense Qwen3 and Qwen2.5, see the [Hugging Face import and verification workflow](examples/hf.md#run-qwen-from-a-pinned-snapshot). `chat`, `finetune`, and `reinforce` read the imported tokenizer, and `gguf llama` embeds it into a [standalone GGUF for sharing](examples/gguf.md#share-a-qwen-gguf-on-hugging-face).
+For dense Qwen3, Qwen2.5, and hybrid MoE Qwen4, see the [Hugging Face import and verification workflow](examples/hf.md#run-qwen-from-a-pinned-snapshot). `chat` and `pipe text` run imported `Q4M1` checkpoints or Qwen4 Hugging Face snapshots directly (`--template qwen4`, `--thinking on|off`, `--reasoning-effort xhigh|high|low|off`), `finetune` and `reinforce` read the imported tokenizer, and `gguf llama` embeds dense Qwen tokenizers into a [standalone GGUF for sharing](examples/gguf.md#share-a-qwen-gguf-on-hugging-face).
 
 ## Layout
 
 ```
 include/llm/tokenizer.hpp   Tokenizer and model-directory loading
 include/llm/chat_template.hpp  ChatWrap for dialogue, plain, and ChatML
-include/llm/hf_tokenizer.hpp   Hugging Face tokenizer.json
+include/llm/hf_tokenizer.hpp   Hugging Face tokenizer.json and Qwen4 tiktoken.model
+include/llm/qwen4.hpp          Qwen4 hybrid MoE / Gated DeltaNet / QSA / PLE runtime
 include/llm/bpe.hpp         BpeTokenizer
 include/llm/data.hpp        TextDataset and token files
 include/llm/presets.hpp     tiny through large, including mid, base-medium, and base-large, plus llama, qwen, gpt2, gpt3, and bert configs, AdamW groups
@@ -80,7 +81,8 @@ include/llm/speech.hpp      voice codec, prompts, transcribe, and synthesize
 include/llm/qwen3_tts.hpp   Qwen3-TTS talker, code predictor, and 12 Hz decoder
 include/llm/whisper.hpp     Whisper log-mel, loader, and greedy transcription
 src/bpe.cpp                 byte-level BPE, train, and the LPB1 file
-src/hf_tokenizer.cpp        Hugging Face tokenizer.json byte-level BPE
+src/hf_tokenizer.cpp        Hugging Face tokenizer.json and Qwen4 tiktoken.model byte-level BPE
+src/qwen4.cpp               Qwen4 zero-copy mmap inference runtime (Q4M1 and HF safetensors)
 src/data.cpp                token file and next-token batches
 src/presets.cpp             preset configs and adamw_groups
 src/train.cpp               warmup/cosine schedule and the fit loop

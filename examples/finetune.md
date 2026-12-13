@@ -2,7 +2,7 @@
 
 `finetune` is the continued-training example in [`finetune.cpp`](finetune.cpp). It loads `model.bin` and its tokenizer from [`train_data`](train_data.md), [`hf import`](hf.md), or an earlier `finetune` run, encodes a new file list with that tokenizer, and keeps training. It writes a new directory and prints a continuation. A bidirectional checkpoint, including `bert-*`, keeps training masked tokens and does not print a continuation. It is a separate program from `llm_tests`.
 
-The checkpoint's vocab and model shape stay as they are. `finetune` accepts `tokenizer.bpe` or `tokenizer.json`. For an imported Qwen checkpoint with a padded vocabulary, the token file records the model's vocabulary width while keeping the original token IDs. If the source used tied embeddings, `hf import` copied the token table into the output layer and finetuning updates the two weights independently.
+The checkpoint's vocab and model shape stay as they are. `finetune` accepts `tokenizer.bpe`, `tokenizer.json`, or Qwen4 `tiktoken.model`. For an imported Qwen checkpoint with a padded vocabulary, the token file records the model's vocabulary width while keeping the original token IDs. If the source used tied embeddings, `hf import` copied the token table into the output layer and finetuning updates the two weights independently.
 
 Build from the repository root. Requirements are in the [README](../README.md).
 
@@ -35,7 +35,7 @@ Use text you have the rights to train on.
   --prompt "The morning after"
 ```
 
-For an imported Qwen2.5 checkpoint, select its Hugging Face tokenizer explicitly with `--tokenizer qwen2.5`. The command reads the tokenizer files from `--from` by default. If the matching files are stored separately, pass their directory with `--tokenizer-dir`.
+For an imported Qwen2.5 or Qwen4-tokenized checkpoint, select its Hugging Face tokenizer explicitly with `--tokenizer qwen2.5` or `--tokenizer qwen4`. The command reads the tokenizer files from `--from` by default. If the matching files are stored separately, pass their directory with `--tokenizer-dir`.
 
 ```bash
 ./build/finetune --from qwen25.model --files more.txt --out qwen25-ft \
@@ -72,8 +72,8 @@ With `--steps` of 100 or more, `model.bin` is also written every 100 steps. The 
 | `--from DIR` | | checkpoint directory, read only |
 | `--files LIST` | | new text, one path per line |
 | `--out DIR` | | new directory, different from `--from` |
-| `--tokenizer qwen2.5` | load from `--from` by format | explicitly use the Qwen2.5 Hugging Face tokenizer |
-| `--tokenizer-dir DIR` | `--from` | directory with matching tokenizer files when using `--tokenizer qwen2.5` |
+| `--tokenizer qwen2.5\|qwen4` | load from `--from` by format | explicitly use the Qwen2.5 or Qwen4 Hugging Face tokenizer |
+| `--tokenizer-dir DIR` | `--from` | directory with matching tokenizer files when using `--tokenizer qwen2.5` or `qwen4` |
 | `--seq-len N` | 256 | tokens per example, at most the checkpoint maximum |
 | `--batch N` | 4 | examples per step |
 | `--steps N` | 200 | AdamW updates |

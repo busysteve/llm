@@ -56,7 +56,7 @@ The same file list trains an encoder. `--seq-len` must be at most 512. `train_da
 
 `chat-run/` must contain `model.bin` and `tokenizer.bpe`. The other `train_data` files are not read by `chat`. A public llama.cpp GGUF, including Qwen2 and Qwen3, becomes that directory with `gguf from MODEL.GGUF chat-run`. A model trained with `--preset qwen-tiny`, `qwen-small`, or `qwen-base` loads the same way. See [gguf](gguf.md).
 
-An `hf import` directory is loaded when it has `model.bin` and `tokenizer.json`. `tokenizer.bpe` wins when both files are present. The Hugging Face ids stay as they are. `tokenizer_config.json` supplies the default bos and eos flags, and `generation_config.json` supplies the stop ids. `add_bos_token` prepends bos on each prompt. Sampling stops on every id in `eos_token_id`, which may be one integer or a list, and that id is left off the reply. Rows without a token in the imported tokenizer are excluded from sampling.
+An `hf import` directory is loaded when it has `model.bin` and `tokenizer.json` or `tiktoken.model` (or a Qwen4 Hugging Face snapshot directory with `config.json`, safetensors, and `tiktoken.model`/`tokenizer.json`). `tokenizer.bpe` wins when both files are present. The Hugging Face ids stay as they are. `tokenizer_config.json` supplies the default bos and eos flags, and `generation_config.json` supplies the stop ids. `add_bos_token` prepends bos on each prompt. Sampling stops on every id in `eos_token_id`, which may be one integer or a list, and that id is left off the reply. Rows without a token in the imported tokenizer are excluded from sampling.
 
 ## Talk
 
@@ -139,7 +139,7 @@ Sampling stops on the tokenizer eos id. A Hugging Face directory with `eos_token
 
 With `--plain`, a completed turn is the line, the reply, and a newline. The next prompt is that transcript then the line. A decoded newline and `User:` does not end the reply. One leading space stays on screen.
 
-`--chatml` and `--template qwen` write a completed turn as `<|im_start|>user`, a newline, the line, `<|im_end|>`, a newline, `<|im_start|>assistant`, a newline, the reply, and `<|im_end|>`. The next prompt ends at `<|im_start|>assistant` and a newline, with no reply yet. The reply is cut at `<|im_end|>` or `<|im_start|>`, and trailing CR and LF are removed. One leading space stays on screen. Combining `--plain`, `--chatml`, or `--template` fails with `template`. `--template qwen2.5` adds the default system message for the Qwen2.5 Instruct snapshot. `--template qwen3` applies Qwen3's text-only user and assistant template and removes completed reasoning spans from conversation history. Use `--thinking off` with that template to start the answer with the upstream empty thinking block. These ChatML wraps tokenize the rendered prompt without additional BOS or EOS tokens.
+`--chatml` and `--template qwen` write a completed turn as `<|im_start|>user`, a newline, the line, `<|im_end|>`, a newline, `<|im_start|>assistant`, a newline, the reply, and `<|im_end|>`. The next prompt ends at `<|im_start|>assistant` and a newline, with no reply yet. The reply is cut at `<|im_end|>` or `<|im_start|>`, and trailing CR and LF are removed. One leading space stays on screen. Combining `--plain`, `--chatml`, or `--template` fails with `template`. `--template qwen2.5` adds the default system message for the Qwen2.5 Instruct snapshot. `--template qwen3` applies Qwen3's text-only user and assistant template and removes completed reasoning spans from conversation history. `--template qwen4` applies Qwen4's chat template (using `<|thought|>` / `<|/thought|>` with anti-injection segment encoding so literal special tokens in user or assistant text stay plain text) and accepts `--thinking on|off` or `--reasoning-effort xhigh|high|low|off` (default `high` when thinking is on). Use `--thinking off` with `qwen3` or `qwen4` to start the answer with the upstream empty thinking block. These ChatML wraps tokenize the rendered prompt without additional BOS or EOS tokens.
 
 Each call encodes the whole prompt. A causal model prefills it. A bidirectional model runs `forward` once per new token. Nothing is kept in the KV cache between turns.
 
@@ -151,7 +151,7 @@ Most presets use `max_seq_len` 1024. Every `gpt3-*` preset uses 2048. Every `ber
 
 | Flag | Default | Role |
 |---|---|---|
-| `--model DIR` | | directory with `model.bin` and `tokenizer.bpe`, or `model.bin` and `tokenizer.json` |
+| `--model DIR` | | directory with `model.bin` and `tokenizer.bpe`/`tokenizer.json`/`tiktoken.model`, or a Qwen4 HF snapshot directory |
 | `--max-new-tokens N` | 128 | tokens to sample for the reply |
 | `--temperature FLOAT` | 0.8 | `0` is greedy |
 | `--top-k N` | 40 | `0` disables top-k |
@@ -161,8 +161,9 @@ Most presets use `max_seq_len` 1024. Every `gpt3-*` preset uses 2048. Every `ber
 | `--once TEXT` | | one reply, then exit |
 | `--plain` | | prompt is the line, with no `User:` / `Assistant:` tags |
 | `--chatml` | | wrap each turn as ChatML (`<|im_start|>user` / `assistant`) for models trained with `--chatml` |
-| `--template qwen\|qwen2.5\|qwen3` | | Use basic ChatML or the corresponding Qwen text template |
-| `--thinking on\|off` | on | Qwen3 thinking mode |
+| `--template qwen\|qwen2.5\|qwen3\|qwen4` | | Use basic ChatML or the corresponding Qwen text template |
+| `--thinking on\|off` | on | Qwen3/Qwen4 thinking mode |
+| `--reasoning-effort LEVEL` | high | Qwen4 reasoning effort (`xhigh`, `high`, `low`, `off`) |
 | `--from HOST PORT` | | listen on TCP and read newline-delimited UTF-8 lines from one connection |
 | `--to HOST PORT` | | connect over TCP and write raw UTF-8 reply lines (no `model>` prefix) |
 | `--keep-open` | | keep `--from` listener open across disconnects and reconnect `--to` automatically |

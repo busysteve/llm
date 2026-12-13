@@ -95,8 +95,8 @@ void usage() {
       "  --from DIR                 required, read-only\n"
       "  --files LIST               required\n"
       "  --out DIR                  required, must differ from --from\n"
-      "  --tokenizer qwen2.5        use the Qwen2.5 tokenizer from --from\n"
-      "  --tokenizer-dir DIR        load matching Qwen2.5 files from DIR instead\n"
+      "  --tokenizer qwen2.5|qwen4  use the Qwen2.5 or Qwen4 tokenizer from --from\n"
+      "  --tokenizer-dir DIR        load matching Qwen tokenizer files from DIR instead\n"
       "  --seq-len N                default 256, at most the checkpoint max\n"
       "  --batch N                  default 4\n"
       "  --steps N                  default 200\n"
@@ -163,7 +163,8 @@ Options parse(int argc, char** argv) {
     else if (flag == "--files") opt.files = need(i, argc, argv);
     else if (flag == "--out") opt.out = need(i, argc, argv);
     else if (flag == "--tokenizer") {
-      if (need(i, argc, argv) != "qwen2.5") throw std::runtime_error("--tokenizer");
+      const std::string kind = need(i, argc, argv);
+      if (kind != "qwen2.5" && kind != "qwen4") throw std::runtime_error("--tokenizer");
       opt.qwen_tokenizer = true;
     } else if (flag == "--tokenizer-dir") opt.tokenizer_dir = need(i, argc, argv);
     else if (flag == "--seq-len") opt.seq_len = need_int(i, argc, argv);
@@ -201,7 +202,7 @@ Options parse(int argc, char** argv) {
     throw std::runtime_error("out");
   }
   if (!opt.tokenizer_dir.empty() && !opt.qwen_tokenizer) {
-    throw std::runtime_error("--tokenizer-dir requires --tokenizer qwen2.5");
+    throw std::runtime_error("--tokenizer-dir requires --tokenizer qwen2.5 or qwen4");
   }
   if (opt.seq_len < 1) throw std::runtime_error("seq_len");
   if (opt.batch < 1) throw std::runtime_error("batch");

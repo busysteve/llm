@@ -12,10 +12,11 @@ cmake --build build -j --target hf
 
 `import` reads `config.json` and either `model.safetensors` or `model.safetensors.index.json`. F32, F16, and BF16 tensors widen to float32. The written checkpoint has no optimizer. `LoadMode::Inference` can load it.
 
-This step accepts five families:
+This step accepts six families:
 
 | `model_type` | Checkpoint | What is kept |
 |---|---|---|
+| `qwen4_moe`, `qwen4_moe_text`, `qwen4_exp`, `qwen4` | `Q4M1` v1 | raw BF16/F32/I64 language-model weights (4-stream Gated Residual Hyper-Connections, PLE n-gram shards, Gated DeltaNet linear attention, Qwen Sparse Attention + QSA indexer, Sparse MoE + gated shared expert; skips `model.visual.*` and `mtp.*`), plus `tiktoken.model` / `tokenizer.json` and configs for `chat` and `pipe text` |
 | `qwen3` | version 3 | grouped-query attention, a head dim other than `d_model / heads`, QK-norm, the file's RoPE base, and its RMSNorm epsilon |
 | `qwen2` | version 7 when QKV bias is present, otherwise version 1 or 3 | the three Q, K, and V biases, and no other linear bias |
 | `llama` with no `rope_scaling`, no attention bias, and no sliding window | version 1 when the heads are square and the RoPE base is 10000 | separate Q, K, and V, RMSNorm, SwiGLU |
@@ -26,7 +27,7 @@ Q and K weights are interleaved per head. Hugging Face stores them for rotate-ha
 
 `--context N` sets `max_seq_len`. The default is `max_position_embeddings`.
 
-`qwen3`, `qwen2`, and `whisper` require `tokenizer.json` in the snapshot. `llama` requires `tokenizer.model`. The converter copies those files, plus `tokenizer_config.json`, `generation_config.json`, `special_tokens_map.json`, and `vocab.txt` and `chat_template.jinja` when they are present (and `config.json`, `preprocessor_config.json`, `normalizer.json`, `vocab.json`, `merges.txt`, and `added_tokens.json` for `whisper`). It does not parse them. `chat` loads `tokenizer.json` from the output directory and keeps the Hugging Face ids. A Llama 2 directory still needs `tokenizer.model`, which `chat` does not read yet.
+`qwen4` requires `tiktoken.model`, `tokenizer.json`, or `tokenizer-compat/tokenizer.json`. `qwen3`, `qwen2`, and `whisper` require `tokenizer.json` in the snapshot. `llama` requires `tokenizer.model`. The converter copies those files, plus `tokenizer_config.json`, `generation_config.json`, `special_tokens_map.json`, and `vocab.txt` and `chat_template.jinja` when they are present (and `config.json`, `preprocessor_config.json`, `normalizer.json`, `vocab.json`, `merges.txt`, and `added_tokens.json` for `whisper`). It does not parse them. `chat` loads `tiktoken.model` or `tokenizer.json` from the output directory (or loads an unimported Qwen4 snapshot directly) and keeps the Hugging Face ids. A Llama 2 directory still needs `tokenizer.model`, which `chat` does not read yet.
 
 A float32 checkpoint of a 7B model is about 28 GB plus the KV cache. The converter keeps one tensor in flight, then writes the whole `model.bin`.
 
@@ -41,9 +42,13 @@ hf download Qwen/Qwen2.5-0.5B-Instruct --revision 7ae557604adf67be50417f59c2c2f1
 ./build/hf import qwen25-hf qwen25-run --context 2048
 ./build/chat --model qwen3-run --template qwen3 --thinking off --once 'Hello'
 ./build/chat --model qwen25-run --template qwen2.5 --once 'Hello'
+# Qwen4 (either converted with hf import or directly from the HF snapshot directory):
+./build/hf import qwen4-hf qwen4-run --context 8192
+./build/chat --model qwen4-run --template qwen4 --thinking off --once 'Hello'
+./build/chat --model qwen4-hf --template qwen4 --reasoning-effort low --once 'What is 2 + 2?'
 ```
 
-Use `--plain` for completion. The Qwen templates cover user and assistant text turns. Qwen3 thinking mode defaults to on. `finetune` and `reinforce` copy the tokenizer and its metadata into their output. The first finetune starts a fresh AdamW. Subsequent runs can resume from its saved optimizer state. See [finetune](finetune.md), [reinforce](reinforce.md), and [GGUF export](gguf.md#share-a-qwen-gguf-on-hugging-face).
+Use `--plain` for completion. The Qwen templates cover user and assistant text turns. Qwen3 and Qwen4 thinking mode defaults to on; Qwen4 also supports `--reasoning-effort xhigh|high|low|off` and encodes user/assistant text with special-token injection disabled. `finetune` and `reinforce` copy the tokenizer and its metadata into their output. The first finetune starts a fresh AdamW. Subsequent runs can resume from its saved optimizer state. See [finetune](finetune.md), [reinforce](reinforce.md), and [GGUF export](gguf.md#share-a-qwen-gguf-on-hugging-face).
 
 ### Compare against Transformers
 
@@ -63,7 +68,7 @@ Errors print `hf: <reason>` on stderr and the process exits 1.
 
 | Reason | Meaning |
 |---|---|
-| `architecture` | `model_type` is not `qwen3`, `qwen2`, `llama`, `whisper`, or `qwen3_tts` |
+| `architecture` | `model_type` is not `qwen4_moe`, `qwen4_moe_text`, `qwen4_exp`, `qwen4`, `qwen3`, `qwen2`, `llama`, `whisper`, or `qwen3_tts` |
 | `activation` | `hidden_act` is not `silu` |
 | `rope` | `rope_scaling` is set, `partial_rotary_factor` is not 1, or the head dim is odd |
 | `bias` | `qwen3` or `llama` has `attention_bias` or any linear bias; `qwen2` has a linear bias other than `q_proj`, `k_proj`, and `v_proj`, or those tensors are present while `attention_bias` is false |
@@ -81,7 +86,7 @@ Llama 3 RoPE scaling, Mistral, GPT-2, and BERT stop here. Their graphs are not i
 
 ## Check the converter
 
-`hf self-test` builds a tiny sharded Qwen3 snapshot, a single-file Llama snapshot, and a Qwen2 snapshot with QKV bias. It checks the Q/K interleave, the gate/up pack, a BF16 widen, an F16 widen, a tied `lm_head` copy, the version byte, and that the Qwen2 file is version 7 with interleaved Q and K biases and a straight V bias. It also checks that Mixtral, Llama 3 scaling, attention bias on Qwen3 and Llama, a Qwen2 output bias, a missing QKV bias, a sliding window, a missing tokenizer, a bad dtype, and an expert tensor are rejected. It does not need a GPU or a downloaded model.
+`hf self-test` builds a tiny sharded Qwen3 snapshot, a single-file Llama snapshot, a Qwen2 snapshot with QKV bias, a Whisper snapshot, and a sharded Qwen4 MoE + PLE + Gated DeltaNet + QSA snapshot. It checks the Q/K interleave, the gate/up pack, a BF16 widen, an F16 widen, a tied `lm_head` copy, the version byte, `Q4M1` header and skipped visual/MTP tensors, and that the Qwen2 file is version 7 with interleaved Q and K biases and a straight V bias. It also checks that Mixtral, Llama 3 scaling, attention bias on Qwen3 and Llama, a Qwen2 output bias, a missing QKV bias, a sliding window, a missing tokenizer, a bad dtype, and an expert tensor on dense models are rejected. It does not need a GPU or a downloaded model.
 
 ```bash
 ./build/hf self-test

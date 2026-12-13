@@ -1,5 +1,6 @@
 #include "json.hpp"
 
+#include <algorithm>
 #include <cerrno>
 #include <cmath>
 #include <cstdint>
@@ -22,6 +23,8 @@ constexpr uint32_t kWhisperMagic = 0x31505357u;
 constexpr uint32_t kWhisperVersion = 1u;
 constexpr uint32_t kQwen3TtsMagic = 0x31543351u;  // "Q3T1"
 constexpr uint32_t kQwen3TtsVersion = 1u;
+constexpr uint32_t kQwen4Magic = 0x314D3451u;     // "Q4M1"
+constexpr uint32_t kQwen4Version = 1u;
 constexpr uint64_t kMaxHeader = 64ull << 20;
 
 using llm_example::Json;
@@ -159,7 +162,8 @@ int64_t shape_product(const std::vector<int64_t>& shape) {
 
 class Bundle {
  public:
-  explicit Bundle(const std::filesystem::path& dir, bool allow_rank3 = false) : allow_rank3_(allow_rank3) {
+  explicit Bundle(const std::filesystem::path& dir, bool allow_rank3 = false, bool allow_qwen4 = false)
+      : allow_rank3_(allow_rank3), allow_qwen4_(allow_qwen4) {
     const auto index_path = dir / "model.safetensors.index.json";
     if (std::filesystem::is_regular_file(index_path)) {
       const Json index = parse_json(read_text(index_path));
@@ -236,6 +240,29 @@ class Bundle {
     }
   }
 
+  void finish_qwen4() const {
+    for (const auto& entry : tensors_) {
+      if (entry.second.used || ignored_name(entry.first)) continue;
+      throw std::runtime_error("tensor");
+    }
+  }
+
+  const StTensor& take_raw(const std::string& name, const std::vector<int64_t>& want) {
+    const auto it = tensors_.find(name);
+    if (it == tensors_.end() || it->second.used) throw std::runtime_error("tensor");
+    if (!want.empty() && it->second.tensor.shape != want) throw std::runtime_error("tensor");
+    it->second.used = true;
+    return it->second.tensor;
+  }
+
+  const StTensor* try_take_raw(const std::string& name, const std::vector<int64_t>& want) {
+    const auto it = tensors_.find(name);
+    if (it == tensors_.end() || it->second.used) return nullptr;
+    if (!want.empty() && it->second.tensor.shape != want) throw std::runtime_error("tensor");
+    it->second.used = true;
+    return &it->second.tensor;
+  }
+
  private:
   struct Stored {
     StTensor tensor;
@@ -245,6 +272,7 @@ class Bundle {
   std::map<std::string, Stored> tensors_;
   std::vector<int> fds_;
   bool allow_rank3_ = false;
+  bool allow_qwen4_ = false;
 
   void load_shard(const std::filesystem::path& path) {
     const int fd = ::open(path.c_str(), O_RDONLY);
@@ -260,11 +288,17 @@ class Bundle {
     if (root.kind != Json::Kind::Object) throw std::runtime_error("json");
     for (const auto& entry : root.o) {
       if (entry.first == "__metadata__") continue;
-      if (moe_name(entry.first)) throw std::runtime_error("moe");
+      if (allow_qwen4_) {
+        if (entry.first.compare(0, 13, "model.visual.") == 0 || entry.first.compare(0, 4, "mtp.") == 0) continue;
+      } else {
+        if (moe_name(entry.first)) throw std::runtime_error("moe");
+      }
       if (entry.second.kind != Json::Kind::Object) throw std::runtime_error("json");
       const Json& dtype = need_key(entry.second, "dtype");
       if (dtype.kind != Json::Kind::String) throw std::runtime_error("json");
-      if (dtype.s != "F32" && dtype.s != "F16" && dtype.s != "BF16") throw std::runtime_error("dtype");
+      const bool ok_dtype = dtype.s == "F32" || dtype.s == "F16" || dtype.s == "BF16" ||
+                            (allow_qwen4_ && dtype.s == "I64");
+      if (!ok_dtype) throw std::runtime_error("dtype");
       const Json& shape = need_key(entry.second, "shape");
       const Json& offsets = need_key(entry.second, "data_offsets");
       if (shape.kind != Json::Kind::Array || offsets.kind != Json::Kind::Array || offsets.a.size() != 2) {
@@ -279,7 +313,7 @@ class Bundle {
         tensor.shape.push_back(dim_i);
       }
       if (tensor.shape.size() != 1 && tensor.shape.size() != 2 &&
-          !(allow_rank3_ && tensor.shape.size() == 3)) {
+          !((allow_rank3_ || allow_qwen4_) && tensor.shape.size() == 3)) {
         throw std::runtime_error("tensor");
       }
       const double begin = offsets.a[0].kind == Json::Kind::Number ? offsets.a[0].n : -1;
@@ -290,7 +324,7 @@ class Bundle {
       tensor.begin = static_cast<uint64_t>(begin);
       tensor.end = static_cast<uint64_t>(end);
       const int64_t numel = shape_product(tensor.shape);
-      const uint64_t width = tensor.dtype == "F32" ? 4u : 2u;
+      const uint64_t width = tensor.dtype == "I64" ? 8u : (tensor.dtype == "F32" ? 4u : 2u);
       if (tensor.end - tensor.begin != static_cast<uint64_t>(numel) * width) throw std::runtime_error("tensor");
       if (!tensors_.emplace(entry.first, Stored{std::move(tensor), false}).second) throw std::runtime_error("tensor");
     }
@@ -476,6 +510,7 @@ class OutFile {
   OutFile(const OutFile&) = delete;
   OutFile& operator=(const OutFile&) = delete;
 
+  void u8(uint8_t value) { raw(&value, 1); }
   void u32(uint32_t value) {
     uint8_t bytes[4] = {static_cast<uint8_t>(value), static_cast<uint8_t>(value >> 8),
                         static_cast<uint8_t>(value >> 16), static_cast<uint8_t>(value >> 24)};
@@ -486,6 +521,27 @@ class OutFile {
     u32(static_cast<uint32_t>(value >> 32));
   }
   void i32(int value) { u32(static_cast<uint32_t>(value)); }
+  void i64(int64_t value) { u64(static_cast<uint64_t>(value)); }
+  void copy_fd_range(int src_fd, uint64_t offset, uint64_t nbytes) {
+    constexpr size_t kChunk = 16u << 20;
+    std::vector<uint8_t> chunk(static_cast<size_t>(std::min<uint64_t>(nbytes, kChunk)));
+    uint64_t done = 0;
+    while (done < nbytes) {
+      const size_t want = static_cast<size_t>(std::min<uint64_t>(nbytes - done, chunk.size()));
+      size_t got = 0;
+      while (got < want) {
+        const ssize_t r = ::pread(src_fd, chunk.data() + got, want - got, static_cast<off_t>(offset + done + got));
+        if (r < 0) {
+          if (errno == EINTR) continue;
+          throw std::runtime_error("read");
+        }
+        if (r == 0) throw std::runtime_error("read");
+        got += static_cast<size_t>(r);
+      }
+      raw(chunk.data(), want);
+      done += want;
+    }
+  }
   void f32(float value) {
     uint32_t bits = 0;
     std::memcpy(&bits, &value, sizeof(bits));
@@ -1287,6 +1343,313 @@ void import_qwen3_tts(const std::filesystem::path& model_dir, const std::filesys
   std::printf("hf: wrote %s (qwen3_tts v%u)\n", (out_dir / "model.bin").string().c_str(), kQwen3TtsVersion);
 }
 
+bool is_qwen4_type(const std::string& mt) {
+  return mt == "qwen4_moe" || mt == "qwen4_moe_text" || mt == "qwen4_exp" || mt == "qwen4";
+}
+
+int opt_i32(const Json& obj, const char* key, int fallback, int min_v = 0) {
+  const Json* v = obj.find(key);
+  if (!v || v->kind == Json::Kind::Null) return fallback;
+  return as_i32(*v, "config", min_v);
+}
+
+float opt_f32(const Json& obj, const char* key, float fallback) {
+  const Json* v = obj.find(key);
+  if (!v || v->kind == Json::Kind::Null) return fallback;
+  return as_f32(*v, "config");
+}
+
+uint32_t qwen4_dtype_code(const std::string& dt) {
+  if (dt == "F32") return 0u;
+  if (dt == "F16") return 1u;
+  if (dt == "BF16") return 2u;
+  if (dt == "I64") return 4u;
+  throw std::runtime_error("dtype");
+}
+
+void import_qwen4(const std::filesystem::path& model_dir, const std::filesystem::path& out_dir,
+                  const Json& root, std::optional<int> context) {
+  const Json* tc = root.find("text_config");
+  const Json& cfg = (tc && tc->kind == Json::Kind::Object) ? *tc : root;
+
+  const Json* act = cfg.find("hidden_act");
+  if (act && act->kind != Json::Kind::Null) {
+    if (act->kind != Json::Kind::String || act->s != "silu") throw std::runtime_error("activation");
+  }
+  const Json* attn_bias = cfg.find("attention_bias");
+  if (attn_bias && attn_bias->kind == Json::Kind::Bool && attn_bias->b) throw std::runtime_error("bias");
+
+  const int vocab = as_i32(need_key(cfg, "vocab_size"), "config", 1);
+  const int hidden = as_i32(need_key(cfg, "hidden_size"), "config", 1);
+  const int layers = as_i32(need_key(cfg, "num_hidden_layers"), "config", 1);
+  const int heads = as_i32(need_key(cfg, "num_attention_heads"), "config", 1);
+  const int kv_heads = opt_i32(cfg, "num_key_value_heads", heads, 1);
+  const int head_dim = opt_i32(cfg, "head_dim", hidden / heads, 2);
+  const int max_seq = context ? *context : opt_i32(cfg, "max_position_embeddings", 32768, 1);
+  const float rms_eps = opt_f32(cfg, "rms_norm_eps", 1e-6f);
+  float rope_theta = opt_f32(cfg, "rope_theta", 10000000.f);
+  float partial_rotary = opt_f32(cfg, "partial_rotary_factor", 0.25f);
+  if (const Json* rp = cfg.find("rope_parameters"); rp && rp->kind == Json::Kind::Object) {
+    rope_theta = opt_f32(*rp, "rope_theta", rope_theta);
+    partial_rotary = opt_f32(*rp, "partial_rotary_factor", partial_rotary);
+  }
+  const int hc_count = opt_i32(cfg, "hc_count", 4, 1);
+  const int hc_lowrank = opt_i32(cfg, "hc_lowrank", 256, 1);
+  const int lin_conv_k = opt_i32(cfg, "linear_conv_kernel_dim", 4, 1);
+  const int lin_kd = opt_i32(cfg, "linear_key_head_dim", 128, 1);
+  const int lin_nk = opt_i32(cfg, "linear_num_key_heads", 16, 1);
+  const int lin_nv = opt_i32(cfg, "linear_num_value_heads", 32, 1);
+  const int lin_vd = opt_i32(cfg, "linear_value_head_dim", 128, 1);
+  const int idx_nh = opt_i32(cfg, "indexer_n_heads", 4, 0);
+  const int idx_nkv = opt_i32(cfg, "indexer_kv_heads", 1, 0);
+  const int idx_hd = opt_i32(cfg, "indexer_head_dim", 128, 1);
+  const int idx_budget = opt_i32(cfg, "indexer_budget", 2048, 1);
+  const int idx_cr = opt_i32(cfg, "indexer_compress_ratio", 4, 1);
+  const int num_experts = opt_i32(cfg, "num_experts", 0, 0);
+  const int num_experts_per_tok = opt_i32(cfg, "num_experts_per_tok", num_experts > 0 ? 8 : 0, 0);
+  const int moe_inter = opt_i32(cfg, "moe_intermediate_size", opt_i32(cfg, "intermediate_size", 512, 1), 1);
+  const int shared_inter = opt_i32(cfg, "shared_expert_intermediate_size", 0, 0);
+  const int ngram_size = opt_i32(cfg, "ngram_size", 3, 2);
+  const int heads_per_ngram = opt_i32(cfg, "heads_per_ngram", 8, 1);
+  const int ple_conv_k = opt_i32(cfg, "ple_conv_kernel_size", 4, 1);
+  const int ple_embed_dim = opt_i32(cfg, "ple_embed_dim", hidden, 1);
+  const int split_ngram_parts = opt_i32(cfg, "split_ngram_parts", 1, 1);
+
+  int eos_token_id = 248044;
+  if (const Json* eos = cfg.find("eos_token_id"); eos && eos->kind != Json::Kind::Null) {
+    if (eos->kind == Json::Kind::Number) eos_token_id = as_i32(*eos, "config", 0);
+    else if (eos->kind == Json::Kind::Array && !eos->a.empty()) eos_token_id = as_i32(eos->a[0], "config", 0);
+  }
+  bool tie = false;
+  if (const Json* tv = cfg.find("tie_word_embeddings"); tv && tv->kind == Json::Kind::Bool) tie = tv->b;
+  bool lin_gate_sigmoid = false;
+  if (const Json* ogt = cfg.find("output_gate_type"); ogt && ogt->kind == Json::Kind::String) {
+    if (ogt->s == "sigmoid") lin_gate_sigmoid = true;
+    else if (ogt->s == "silu") lin_gate_sigmoid = false;
+    else throw std::runtime_error("config");
+  }
+
+  if (layers > 100000 || heads % kv_heads != 0 || head_dim % 2 != 0 || !(rms_eps > 0.f) || !(rope_theta > 0.f)) {
+    throw std::runtime_error("config");
+  }
+
+  std::vector<int> ple_layer_ids;
+  if (const Json* pl = cfg.find("ple_layer_ids"); pl && pl->kind == Json::Kind::Array) {
+    for (const Json& v : pl->a) ple_layer_ids.push_back(as_i32(v, "config", 1));
+  }
+
+  std::vector<uint8_t> layer_types(static_cast<size_t>(layers), 1u);
+  if (const Json* lt = cfg.find("layer_types"); lt && lt->kind == Json::Kind::Array) {
+    if (static_cast<int>(lt->a.size()) != layers) throw std::runtime_error("config");
+    for (int l = 0; l < layers; ++l) {
+      if (lt->a[static_cast<size_t>(l)].kind != Json::Kind::String) throw std::runtime_error("config");
+      const std::string& s = lt->a[static_cast<size_t>(l)].s;
+      if (s == "linear_attention") layer_types[static_cast<size_t>(l)] = 0u;
+      else if (s == "full_attention") layer_types[static_cast<size_t>(l)] = 1u;
+      else throw std::runtime_error("architecture");
+    }
+  } else {
+    const int interval = opt_i32(cfg, "full_attention_interval", 4, 1);
+    for (int l = 0; l < layers; ++l) layer_types[static_cast<size_t>(l)] = ((l + 1) % interval == 0) ? 1u : 0u;
+  }
+
+  const bool has_tiktoken = std::filesystem::is_regular_file(model_dir / "tiktoken.model");
+  const bool has_tok_json = std::filesystem::is_regular_file(model_dir / "tokenizer.json");
+  const bool has_compat_json = std::filesystem::is_regular_file(model_dir / "tokenizer-compat" / "tokenizer.json");
+  if (!has_tiktoken && !has_tok_json && !has_compat_json) throw std::runtime_error("tokenizer");
+
+  Bundle bundle(model_dir, /*allow_rank3=*/true, /*allow_qwen4=*/true);
+
+  const std::string pfx = bundle.contains("model.language_model.embed_tokens.weight") ? "model.language_model."
+                                                                                      : "model.";
+
+  struct Slot {
+    std::string dst_name;
+    const StTensor* src = nullptr;
+  };
+  std::vector<Slot> slots;
+  auto add = [&](const std::string& dst, const std::string& src, const std::vector<int64_t>& shape) {
+    slots.push_back(Slot{dst, &bundle.take_raw(src, shape)});
+  };
+  auto add_hc = [&](const std::string& dst_p, const std::string& src_p, bool use_combine) {
+    const int hc_hidden = hc_count * hidden;
+    add(dst_p + "hc_norm.weight", src_p + "hc_norm.weight", {hc_hidden});
+    add(dst_p + "input_mix_weight_down.weight", src_p + "input_mix_weight_down.weight", {hc_lowrank, hc_hidden});
+    add(dst_p + "input_mix_weight_up.weight", src_p + "input_mix_weight_up.weight", {hc_hidden, hc_lowrank});
+    if (use_combine) {
+      add(dst_p + "block_inject_weight.weight", src_p + "block_inject_weight.weight", {hc_count, hc_hidden});
+    }
+  };
+
+  add("embed_tokens.weight", pfx + "embed_tokens.weight", {vocab, hidden});
+  if (bundle.contains("lm_head.weight")) {
+    add("lm_head.weight", "lm_head.weight", {vocab, hidden});
+  } else if (!tie) {
+    throw std::runtime_error("tensor");
+  }
+  add_hc("hyper_connection_mixer.", pfx + "hyper_connection_mixer.", false);
+
+  const int hc_hidden = hc_count * hidden;
+  const int key_dim = lin_nk * lin_kd;
+  const int val_dim = lin_nv * lin_vd;
+  const int conv_dim = 2 * key_dim + val_dim;
+  const int q_dim = heads * head_dim;
+  const int kv_dim = kv_heads * head_dim;
+  const int ngram_heads = (ngram_size - 1) * heads_per_ngram;
+
+  for (int l = 0; l < layers; ++l) {
+    const std::string dp = "layers." + std::to_string(l) + ".";
+    const std::string sp = pfx + dp;
+    add_hc(dp + "attn_hyper_connection.", sp + "attn_hyper_connection.", true);
+    add_hc(dp + "mlp_hyper_connection.", sp + "mlp_hyper_connection.", true);
+
+    const bool has_ple = std::find(ple_layer_ids.begin(), ple_layer_ids.end(), l + 1) != ple_layer_ids.end();
+    if (has_ple) {
+      if (ngram_heads < 1 || ple_embed_dim % ngram_heads != 0) throw std::runtime_error("config");
+      const int ple_hd = ple_embed_dim / ngram_heads;
+      const std::string dpp = dp + "ple.";
+      const std::string spp = sp + "ple.";
+      add(dpp + "key_proj.weight", spp + "key_proj.weight", {hc_hidden, ple_embed_dim});
+      add(dpp + "value_proj.weight", spp + "value_proj.weight", {hidden, ple_embed_dim});
+      add(dpp + "norm_key.weight", spp + "norm_key.weight", {hc_hidden});
+      add(dpp + "norm_query.weight", spp + "norm_query.weight", {hc_hidden});
+      add(dpp + "norm_conv.weight", spp + "norm_conv.weight", {hc_hidden});
+      add(dpp + "conv1d.weight", spp + "conv1d.weight", {hc_hidden, 1, ple_conv_k});
+      add(dpp + "ple_embedding.layer_multipliers", spp + "ple_embedding.layer_multipliers", {ngram_size});
+      add(dpp + "ple_embedding.ngram_heads_offsets", spp + "ple_embedding.ngram_heads_offsets", {ngram_heads});
+      add(dpp + "ple_embedding.ngram_heads_vocab_sizes", spp + "ple_embedding.ngram_heads_vocab_sizes", {ngram_heads});
+      if (bundle.contains(spp + "ple_embedding.ngram_embedding.weight")) {
+        const StTensor& t = bundle.take_raw(spp + "ple_embedding.ngram_embedding.weight", {});
+        if (t.shape.size() != 2 || t.shape[1] != ple_hd) throw std::runtime_error("tensor");
+        slots.push_back(Slot{dpp + "ple_embedding.ngram_embedding.weight", &t});
+      } else {
+        for (int s = 0; s < split_ngram_parts; ++s) {
+          const std::string suf = "ple_embedding.ngram_embedding.shard_" + std::to_string(s) + ".weight";
+          const StTensor& t = bundle.take_raw(spp + suf, {});
+          if (t.shape.size() != 2 || t.shape[1] != ple_hd) throw std::runtime_error("tensor");
+          slots.push_back(Slot{dpp + suf, &t});
+        }
+      }
+    }
+
+    if (layer_types[static_cast<size_t>(l)] == 0u) {
+      add(dp + "linear_attn.in_proj_qkv.weight", sp + "linear_attn.in_proj_qkv.weight", {conv_dim, hidden});
+      add(dp + "linear_attn.in_proj_z.weight", sp + "linear_attn.in_proj_z.weight", {val_dim, hidden});
+      add(dp + "linear_attn.in_proj_a.weight", sp + "linear_attn.in_proj_a.weight", {lin_nv, hidden});
+      add(dp + "linear_attn.in_proj_b.weight", sp + "linear_attn.in_proj_b.weight", {lin_nv, hidden});
+      add(dp + "linear_attn.conv1d.weight", sp + "linear_attn.conv1d.weight", {conv_dim, 1, lin_conv_k});
+      add(dp + "linear_attn.A_log", sp + "linear_attn.A_log", {lin_nv});
+      add(dp + "linear_attn.dt_bias", sp + "linear_attn.dt_bias", {lin_nv});
+      add(dp + "linear_attn.norm.weight", sp + "linear_attn.norm.weight", {lin_vd});
+      add(dp + "linear_attn.out_proj.weight", sp + "linear_attn.out_proj.weight", {hidden, val_dim});
+    } else {
+      add(dp + "self_attn.q_proj.weight", sp + "self_attn.q_proj.weight", {q_dim * 2, hidden});
+      add(dp + "self_attn.k_proj.weight", sp + "self_attn.k_proj.weight", {kv_dim, hidden});
+      add(dp + "self_attn.v_proj.weight", sp + "self_attn.v_proj.weight", {kv_dim, hidden});
+      add(dp + "self_attn.o_proj.weight", sp + "self_attn.o_proj.weight", {hidden, q_dim});
+      add(dp + "self_attn.q_norm.weight", sp + "self_attn.q_norm.weight", {head_dim});
+      add(dp + "self_attn.k_norm.weight", sp + "self_attn.k_norm.weight", {head_dim});
+      if (idx_nh > 0 && bundle.contains(sp + "self_attn.indexer.index_qk_proj.weight")) {
+        const int idx_total = (idx_nh + idx_nkv) * idx_hd;
+        add(dp + "self_attn.indexer.index_qk_proj.weight", sp + "self_attn.indexer.index_qk_proj.weight",
+            {idx_total, hidden});
+        add(dp + "self_attn.indexer.q_layernorm.weight", sp + "self_attn.indexer.q_layernorm.weight", {idx_hd});
+        add(dp + "self_attn.indexer.k_layernorm.weight", sp + "self_attn.indexer.k_layernorm.weight", {idx_hd});
+      }
+    }
+
+    if (num_experts > 0) {
+      add(dp + "mlp.gate.weight", sp + "mlp.gate.weight", {num_experts, hidden});
+      add(dp + "mlp.experts.gate_up_proj", sp + "mlp.experts.gate_up_proj", {num_experts, 2 * moe_inter, hidden});
+      add(dp + "mlp.experts.down_proj", sp + "mlp.experts.down_proj", {num_experts, hidden, moe_inter});
+      if (shared_inter > 0) {
+        add(dp + "mlp.shared_expert.gate_proj.weight", sp + "mlp.shared_expert.gate_proj.weight", {shared_inter, hidden});
+        add(dp + "mlp.shared_expert.up_proj.weight", sp + "mlp.shared_expert.up_proj.weight", {shared_inter, hidden});
+        add(dp + "mlp.shared_expert.down_proj.weight", sp + "mlp.shared_expert.down_proj.weight", {hidden, shared_inter});
+        add(dp + "mlp.shared_expert_gate.weight", sp + "mlp.shared_expert_gate.weight", {1, hidden});
+      }
+    } else {
+      add(dp + "mlp.gate_proj.weight", sp + "mlp.gate_proj.weight", {moe_inter, hidden});
+      add(dp + "mlp.up_proj.weight", sp + "mlp.up_proj.weight", {moe_inter, hidden});
+      add(dp + "mlp.down_proj.weight", sp + "mlp.down_proj.weight", {hidden, moe_inter});
+    }
+  }
+  bundle.finish_qwen4();
+
+  std::error_code mkdir_error;
+  std::filesystem::create_directories(out_dir, mkdir_error);
+  if (mkdir_error) throw std::runtime_error("write");
+
+  OutFile out(out_dir / "model.bin");
+  out.u32(kQwen4Magic);
+  out.u32(kQwen4Version);
+  out.i32(vocab);
+  out.i32(hidden);
+  out.i32(layers);
+  out.i32(heads);
+  out.i32(kv_heads);
+  out.i32(head_dim);
+  out.i32(max_seq);
+  out.f32(rms_eps);
+  out.f32(rope_theta);
+  out.f32(partial_rotary);
+  out.i32(hc_count);
+  out.i32(hc_lowrank);
+  out.i32(lin_conv_k);
+  out.i32(lin_kd);
+  out.i32(lin_nk);
+  out.i32(lin_nv);
+  out.i32(lin_vd);
+  out.i32(idx_nh);
+  out.i32(idx_nkv);
+  out.i32(idx_hd);
+  out.i32(idx_budget);
+  out.i32(idx_cr);
+  out.i32(num_experts);
+  out.i32(num_experts_per_tok);
+  out.i32(moe_inter);
+  out.i32(shared_inter);
+  out.i32(ngram_size);
+  out.i32(heads_per_ngram);
+  out.i32(ple_conv_k);
+  out.i32(ple_embed_dim);
+  out.i32(split_ngram_parts);
+  out.i32(eos_token_id);
+  out.u32(static_cast<uint32_t>(ple_layer_ids.size()));
+  for (int pid : ple_layer_ids) out.i32(pid);
+  for (uint8_t kind : layer_types) out.u8(kind);
+  out.pad8();
+  out.u32((tie ? 1u : 0u) | (lin_gate_sigmoid ? 2u : 0u));
+  out.u32(static_cast<uint32_t>(slots.size()));
+
+  for (const Slot& slot : slots) {
+    const StTensor& t = *slot.src;
+    out.u32(static_cast<uint32_t>(slot.dst_name.size()));
+    out.raw(reinterpret_cast<const uint8_t*>(slot.dst_name.data()), slot.dst_name.size());
+    out.u32(static_cast<uint32_t>(t.shape.size()));
+    for (int64_t dim : t.shape) out.i64(dim);
+    out.u32(qwen4_dtype_code(t.dtype));
+    out.pad8();
+    out.copy_fd_range(t.fd, t.data_off + t.begin, t.end - t.begin);
+    out.pad8();
+  }
+  out.commit();
+
+  for (const char* name : {"config.json", "generation_config.json", "tokenizer_config.json", "tiktoken.model",
+                           "tokenizer.json", "special_tokens_map.json", "chat_template.jinja"}) {
+    copy_beside(model_dir / name, out_dir / name);
+  }
+  if (!has_tiktoken && !has_tok_json && has_compat_json) {
+    copy_beside(model_dir / "tokenizer-compat" / "tokenizer.json", out_dir / "tokenizer.json");
+    copy_beside(model_dir / "tokenizer-compat" / "tokenizer_config.json", out_dir / "tokenizer_config.json");
+    copy_beside(model_dir / "tokenizer-compat" / "chat_template.jinja", out_dir / "chat_template.jinja");
+  } else if (std::filesystem::is_regular_file(model_dir / "tokenizer-compat" / "chat_template.jinja") &&
+             !std::filesystem::is_regular_file(out_dir / "chat_template.jinja")) {
+    copy_beside(model_dir / "tokenizer-compat" / "chat_template.jinja", out_dir / "chat_template.jinja");
+  }
+  std::printf("hf: wrote %s (qwen4 v%u)\n", (out_dir / "model.bin").string().c_str(), kQwen4Version);
+}
+
 void import_snapshot(const std::filesystem::path& model_dir, const std::filesystem::path& out_dir,
                      std::optional<int> context) {
   const Json cfg = parse_json(read_text(model_dir / "config.json"));
@@ -1298,6 +1661,10 @@ void import_snapshot(const std::filesystem::path& model_dir, const std::filesyst
   }
   if (model_type.kind == Json::Kind::String && model_type.s == "qwen3_tts") {
     import_qwen3_tts(model_dir, out_dir, cfg, context);
+    return;
+  }
+  if (model_type.kind == Json::Kind::String && is_qwen4_type(model_type.s)) {
+    import_qwen4(model_dir, out_dir, cfg, context);
     return;
   }
   ModelConfig config = read_config(cfg, context);
@@ -2044,6 +2411,118 @@ int self_test() {
     expect(saw_ctx, "self-test whisper context reject");
   }
 
+  {
+    const std::filesystem::path q4_dir = root / "qwen4";
+    std::filesystem::create_directories(q4_dir);
+    write_text(q4_dir / "config.json",
+               "{"
+               "\"model_type\":\"qwen4_moe\","
+               "\"text_config\":{"
+               "\"model_type\":\"qwen4_moe_text\","
+               "\"vocab_size\":12,\"hidden_size\":8,\"num_hidden_layers\":2,"
+               "\"num_attention_heads\":2,\"num_key_value_heads\":1,\"head_dim\":4,"
+               "\"max_position_embeddings\":32,\"rms_norm_eps\":1e-6,"
+               "\"rope_parameters\":{\"rope_theta\":10000000,\"partial_rotary_factor\":0.5},"
+               "\"hc_count\":2,\"hc_lowrank\":4,"
+               "\"layer_types\":[\"linear_attention\",\"full_attention\"],"
+               "\"linear_conv_kernel_dim\":2,\"linear_key_head_dim\":4,\"linear_num_key_heads\":1,"
+               "\"linear_num_value_heads\":2,\"linear_value_head_dim\":4,"
+               "\"indexer_n_heads\":2,\"indexer_kv_heads\":1,\"indexer_head_dim\":4,"
+               "\"indexer_budget\":8,\"indexer_compress_ratio\":2,"
+               "\"num_experts\":4,\"num_experts_per_tok\":2,\"moe_intermediate_size\":4,"
+               "\"shared_expert_intermediate_size\":4,"
+               "\"ngram_size\":3,\"heads_per_ngram\":2,\"ple_conv_kernel_size\":2,"
+               "\"ple_embed_dim\":8,\"ple_layer_ids\":[1],\"split_ngram_parts\":2,"
+               "\"eos_token_id\":10,\"tie_word_embeddings\":false"
+               "}}");
+    write_text(q4_dir / "tiktoken.model", "YQ== 0\n");
+    write_text(q4_dir / "tokenizer_config.json", "{\"tokenizer_class\":\"Qwen4Tokenizer\"}");
+    auto i64_bytes = [](const std::vector<int64_t>& vals) {
+      std::vector<uint8_t> out(vals.size() * 8);
+      std::memcpy(out.data(), vals.data(), out.size());
+      return out;
+    };
+    std::vector<RawTensor> qt;
+    auto push_bf16 = [&](std::string name, std::vector<int64_t> shape, float val) {
+      int64_t n = 1;
+      for (int64_t d : shape) n *= d;
+      qt.push_back(RawTensor{std::move(name), "BF16", std::move(shape),
+                             bf16_bytes(std::vector<float>(static_cast<size_t>(n), val))});
+    };
+    push_bf16("model.language_model.embed_tokens.weight", {12, 8}, 0.25f);
+    push_bf16("lm_head.weight", {12, 8}, 0.5f);
+    push_bf16("model.language_model.hyper_connection_mixer.hc_norm.weight", {16}, 0.f);
+    push_bf16("model.language_model.hyper_connection_mixer.input_mix_weight_down.weight", {4, 16}, 0.f);
+    push_bf16("model.language_model.hyper_connection_mixer.input_mix_weight_up.weight", {16, 4}, 0.f);
+    // Unused visual and mtp tensors must be ignored.
+    push_bf16("model.visual.dummy.weight", {2, 2}, 0.f);
+    push_bf16("mtp.dummy.weight", {2, 2}, 0.f);
+    for (int l = 0; l < 2; ++l) {
+      const std::string p = "model.language_model.layers." + std::to_string(l) + ".";
+      for (const char* hc : {"attn_hyper_connection.", "mlp_hyper_connection."}) {
+        push_bf16(p + hc + "hc_norm.weight", {16}, 0.f);
+        push_bf16(p + hc + "input_mix_weight_down.weight", {4, 16}, 0.f);
+        push_bf16(p + hc + "input_mix_weight_up.weight", {16, 4}, 0.f);
+        push_bf16(p + hc + "block_inject_weight.weight", {2, 16}, 0.f);
+      }
+      if (l == 0) {
+        const std::string pp = p + "ple.";
+        push_bf16(pp + "key_proj.weight", {16, 8}, 0.f);
+        push_bf16(pp + "value_proj.weight", {8, 8}, 0.f);
+        push_bf16(pp + "norm_key.weight", {16}, 0.f);
+        push_bf16(pp + "norm_query.weight", {16}, 0.f);
+        push_bf16(pp + "norm_conv.weight", {16}, 0.f);
+        push_bf16(pp + "conv1d.weight", {16, 1, 2}, 0.f);
+        qt.push_back(RawTensor{pp + "ple_embedding.layer_multipliers", "I64", {3}, i64_bytes({3, 5, 7})});
+        qt.push_back(RawTensor{pp + "ple_embedding.ngram_heads_offsets", "I64", {4}, i64_bytes({0, 5, 10, 15})});
+        qt.push_back(RawTensor{pp + "ple_embedding.ngram_heads_vocab_sizes", "I64", {4}, i64_bytes({5, 5, 5, 5})});
+        push_bf16(pp + "ple_embedding.ngram_embedding.shard_0.weight", {10, 2}, 0.125f);
+        push_bf16(pp + "ple_embedding.ngram_embedding.shard_1.weight", {10, 2}, 0.125f);
+
+        const std::string lp = p + "linear_attn.";
+        push_bf16(lp + "in_proj_qkv.weight", {16, 8}, 0.f);
+        push_bf16(lp + "in_proj_z.weight", {8, 8}, 0.f);
+        push_bf16(lp + "in_proj_a.weight", {2, 8}, 0.f);
+        push_bf16(lp + "in_proj_b.weight", {2, 8}, 0.f);
+        push_bf16(lp + "conv1d.weight", {16, 1, 2}, 0.f);
+        push_bf16(lp + "A_log", {2}, 0.f);
+        push_bf16(lp + "dt_bias", {2}, 0.f);
+        push_bf16(lp + "norm.weight", {4}, 1.f);
+        push_bf16(lp + "out_proj.weight", {8, 8}, 0.f);
+      } else {
+        const std::string ap = p + "self_attn.";
+        push_bf16(ap + "q_proj.weight", {16, 8}, 0.f);
+        push_bf16(ap + "k_proj.weight", {4, 8}, 0.f);
+        push_bf16(ap + "v_proj.weight", {4, 8}, 0.f);
+        push_bf16(ap + "o_proj.weight", {8, 8}, 0.f);
+        push_bf16(ap + "q_norm.weight", {4}, 0.f);
+        push_bf16(ap + "k_norm.weight", {4}, 0.f);
+        push_bf16(ap + "indexer.index_qk_proj.weight", {12, 8}, 0.f);
+        push_bf16(ap + "indexer.q_layernorm.weight", {4}, 0.f);
+        push_bf16(ap + "indexer.k_layernorm.weight", {4}, 0.f);
+      }
+      const std::string mp = p + "mlp.";
+      push_bf16(mp + "gate.weight", {4, 8}, 0.f);
+      push_bf16(mp + "experts.gate_up_proj", {4, 8, 8}, 0.f);
+      push_bf16(mp + "experts.down_proj", {4, 8, 4}, 0.f);
+      push_bf16(mp + "shared_expert.gate_proj.weight", {4, 8}, 0.f);
+      push_bf16(mp + "shared_expert.up_proj.weight", {4, 8}, 0.f);
+      push_bf16(mp + "shared_expert.down_proj.weight", {8, 4}, 0.f);
+      push_bf16(mp + "shared_expert_gate.weight", {1, 8}, 0.f);
+    }
+    write_safetensors(q4_dir / "model.safetensors", qt);
+    const std::filesystem::path q4_out = root / "qwen4-out";
+    import_snapshot(q4_dir, q4_out, 24);
+    expect(std::filesystem::is_regular_file(q4_out / "model.bin"), "self-test qwen4 bin");
+    expect(std::filesystem::is_regular_file(q4_out / "tiktoken.model"), "self-test qwen4 tiktoken");
+    expect(std::filesystem::is_regular_file(q4_out / "config.json"), "self-test qwen4 config");
+    const std::string raw_q4 = read_text(q4_out / "model.bin");
+    MemReader r(std::vector<uint8_t>(raw_q4.begin(), raw_q4.end()));
+    expect(r.u32() == kQwen4Magic && r.u32() == kQwen4Version, "self-test qwen4 magic");
+    expect(r.i32() == 12 && r.i32() == 8 && r.i32() == 2, "self-test qwen4 dims");
+    expect(r.i32() == 2 && r.i32() == 1 && r.i32() == 4 && r.i32() == 24, "self-test qwen4 ctx");
+  }
+
   const std::filesystem::path bad = root / "bad";
   std::filesystem::create_directories(bad);
   write_text(bad / "config.json", "{\"model_type\":\"mixtral\"}");
@@ -2111,27 +2590,34 @@ void usage() {
       "       hf self-test\n"
       "\n"
       "import reads config.json and model.safetensors (or a sharded index)\n"
-      "and writes model.bin. model_type qwen3, qwen2, llama (with no\n"
-      "rope_scaling and no sliding window), whisper, and qwen3_tts are accepted.\n"
+      "and writes model.bin. model_type qwen4_moe, qwen4_moe_text, qwen4_exp,\n"
+      "qwen4, qwen3, qwen2, llama (with no rope_scaling and no sliding window),\n"
+      "whisper, and qwen3_tts are accepted.\n"
+      "qwen4 writes a Q4M1 model.bin preserving BF16/F32/I64 tensors (hyper-\n"
+      "connections, PLE n-gram tables, Gated DeltaNet, Qwen Sparse Attention,\n"
+      "and sparse MoE) and copies tiktoken.model / tokenizer files for chat and\n"
+      "pipe text; vision and MTP tensors are skipped.\n"
       "qwen3 and llama reject attention bias. qwen2 with QKV bias writes version 7\n"
       "and the three Q, K, and V biases. Q and K, weights and biases, are\n"
       "interleaved per head so adjacent-pair RoPE matches rotate-half weights.\n"
       "V bias is copied straight. SwiGLU gate and up are packed into fc1.\n"
-      "F16 and BF16 widen to float32. A tied token table is copied onto\n"
-      "lm_head. The checkpoint records tie_embeddings as false. whisper writes\n"
-      "a WSP1 float32 model.bin and copies config, preprocessor, generation,\n"
-      "and tokenizer files for whisper and pipe stt. qwen3_tts writes a Q3T1\n"
-      "model.bin (talker, code predictor, and 12 Hz decoder) and tokenizer.json\n"
-      "for speech and pipe tts.\n"
+      "F16 and BF16 widen to float32 for dense checkpoints. A tied token table is\n"
+      "copied onto lm_head. The checkpoint records tie_embeddings as false.\n"
+      "whisper writes a WSP1 float32 model.bin and copies config, preprocessor,\n"
+      "generation, and tokenizer files for whisper and pipe stt. qwen3_tts writes\n"
+      "a Q3T1 model.bin (talker, code predictor, and 12 Hz decoder) and\n"
+      "tokenizer.json for speech and pipe tts.\n"
       "\n"
+      "qwen4 requires tiktoken.model, tokenizer.json, or tokenizer-compat/tokenizer.json.\n"
       "qwen3, qwen2, and whisper require tokenizer.json. llama requires\n"
       "tokenizer.json or tokenizer.model. Those files are copied. chat loads\n"
-      "tokenizer.json when tokenizer.bpe is not in the output directory.\n"
+      "tiktoken.model or tokenizer.json when tokenizer.bpe is not in the output\n"
+      "directory.\n"
       "--context N sets max_seq_len for decoder models. The default is\n"
       "max_position_embeddings.\n"
       "\n"
-      "Llama 3 rope scaling, Mistral, GPT-2, BERT, MoE, and any other dtype\n"
-      "are rejected. A qwen2 file stores only the QKV biases.\n",
+      "Llama 3 rope scaling, Mistral, GPT-2, BERT, non-Qwen4 MoE, and any other\n"
+      "dtype are rejected. A qwen2 file stores only the QKV biases.\n",
       stderr);
 }
 

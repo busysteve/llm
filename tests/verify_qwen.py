@@ -36,7 +36,14 @@ def main():
     model = AutoModelForCausalLM.from_pretrained(
         args.snapshot, local_files_only=True, torch_dtype=torch.float32, attn_implementation="eager"
     ).eval()
-    family = {"qwen2": "qwen2.5", "qwen3": "qwen3"}[model.config.model_type]
+    family = {
+        "qwen2": "qwen2.5",
+        "qwen3": "qwen3",
+        "qwen4": "qwen4",
+        "qwen4_moe": "qwen4",
+        "qwen4_moe_text": "qwen4",
+        "qwen4_exp": "qwen4",
+    }[model.config.model_type]
     stops = model.generation_config.eos_token_id
     if isinstance(stops, int):
         stops = [stops]

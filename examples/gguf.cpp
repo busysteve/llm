@@ -1225,7 +1225,7 @@ Tokenizer load_qwen_tokenizer(const std::filesystem::path& path, int vocab) {
       tokenizer_key(split[1], "type", Kind::String).s != "ByteLevel" ||
       tokenizer_flag(split[1], "add_prefix_space") || tokenizer_flag(split[1], "use_regex", true) ||
       tokenizer_key(tokenizer_key(root, "decoder", Kind::Object), "type", Kind::String).s != "ByteLevel" ||
-      tokenizer_flag(model, "byte_fallback") || tokenizer_flag(model, "ignore_merges")) {
+      tokenizer_flag(model, "byte_fallback")) {
     throw std::runtime_error("tokenizer: expected Qwen ByteLevel BPE");
   }
 

@@ -12,6 +12,7 @@ namespace llm {
 struct EncodeOptions {
   bool add_bos = false;
   bool add_eos = false;
+  bool allow_special = true;
 };
 
 class Tokenizer {

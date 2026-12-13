@@ -41,6 +41,7 @@ struct Options {
   std::string preset = "tiny";
   std::optional<int> vocab;
   bool qwen_tokenizer = false;
+  std::string qwen_tokenizer_name;
   int seq_len = 256;
   int batch = 4;
   int steps = 1000;
@@ -120,7 +121,7 @@ void usage() {
       "token appended. --chatml splits each input on a blank line, and each\n"
       "ChatML document is its own tokenizer string with its own eos.\n"
       "\n"
-      "Trains a byte-level BPE tokenizer or loads a Qwen2.5 tokenizer, trains a\n"
+      "Trains a byte-level BPE tokenizer or loads a Qwen2.5/Qwen4 tokenizer, trains a\n"
       "preset transformer, writes the tokenizer and model.bin, then loads both and\n"
       "generates a continuation.\n"
       "\n"
@@ -156,8 +157,8 @@ void usage() {
       "  --head-dim N               override the head width. 0 uses\n"
       "                             d_model / heads\n"
       "  --vocab N                  default 4096 (minimum 259)\n"
-      "  --tokenizer qwen2.5        use the Qwen2.5 tokenizer and its fixed vocab\n"
-      "  --tokenizer-dir DIR        Qwen2.5 files, default qwen25-hf\n"
+      "  --tokenizer qwen2.5|qwen4  use the Qwen2.5 or Qwen4 tokenizer and its fixed vocab\n"
+      "  --tokenizer-dir DIR        Qwen tokenizer files, default qwen25-hf or qwen4-hf\n"
       "                             Resume and reuse load the tokenizer from --out.\n"
       "  --seq-len N                default 256, at most the context cap\n"
       "  --batch N                  default 4\n"
@@ -277,8 +278,10 @@ Options parse(int argc, char** argv) {
     else if (flag == "--dir") opt.dir = need(i, argc, argv);
     else if (flag == "--out") opt.out = need(i, argc, argv);
     else if (flag == "--tokenizer") {
-      if (need(i, argc, argv) != "qwen2.5") throw std::runtime_error("--tokenizer");
+      const std::string kind = need(i, argc, argv);
+      if (kind != "qwen2.5" && kind != "qwen4") throw std::runtime_error("--tokenizer");
       opt.qwen_tokenizer = true;
+      opt.qwen_tokenizer_name = kind;
     } else if (flag == "--tokenizer-dir") opt.tokenizer_dir = need(i, argc, argv);
     else if (flag == "--preset") opt.preset = need(i, argc, argv);
     else if (flag == "--layers") opt.layers = need_int(i, argc, argv);
@@ -373,7 +376,7 @@ Options parse(int argc, char** argv) {
   }
   if (opt.resume && opt.reuse_tokens) throw std::runtime_error("reuse-tokens");
   if (!opt.tokenizer_dir.empty() && (!opt.qwen_tokenizer || opt.resume || opt.reuse_tokens)) {
-    throw std::runtime_error("--tokenizer-dir requires --tokenizer qwen2.5 on a new run");
+    throw std::runtime_error("--tokenizer-dir requires --tokenizer qwen2.5 or qwen4 on a new run");
   }
   if (opt.from_stdin &&
       (opt.resume || opt.reuse_tokens || !opt.files.empty() || !opt.dir.empty())) {
@@ -627,7 +630,7 @@ int main(int argc, char** argv) {
     const std::filesystem::path meta_path = opt.out / "tokens.meta";
     const bool keep_tokens = opt.resume || opt.reuse_tokens;
     const bool native_tokenizer = is_file(tok_path);
-    const bool saved_tokenizer = is_file(opt.out / "tokenizer.json") ||
+    const bool saved_tokenizer = is_file(opt.out / "tokenizer.json") || is_file(opt.out / "tiktoken.model") ||
                                  (native_tokenizer && !opt.qwen_tokenizer);
     if (opt.resume && (!saved_tokenizer || !is_file(model_path) || !is_file(bin_path) ||
                        !is_file(meta_path))) {
@@ -642,9 +645,14 @@ int main(int argc, char** argv) {
     std::filesystem::create_directories(opt.out);
 
     std::unique_ptr<llm::Tokenizer> tok;
+    const std::filesystem::path default_tok_dir =
+        opt.qwen_tokenizer_name == "qwen4" ? std::filesystem::path("qwen4-hf") : std::filesystem::path("qwen25-hf");
     const std::filesystem::path tokenizer_source =
-        opt.tokenizer_dir.empty() ? std::filesystem::path("qwen25-hf") : opt.tokenizer_dir;
-    const std::filesystem::path saved_tok_path = opt.qwen_tokenizer ? opt.out / "tokenizer.json" : tok_path;
+        opt.tokenizer_dir.empty() ? default_tok_dir : opt.tokenizer_dir;
+    const std::filesystem::path saved_tok_path =
+        opt.qwen_tokenizer ? (is_file(tokenizer_source / "tiktoken.model") ? opt.out / "tiktoken.model"
+                                                                           : opt.out / "tokenizer.json")
+                           : tok_path;
     const auto save_tokenizer = [&] {
       if (opt.qwen_tokenizer) llm::HfTokenizer::copy_directory(tokenizer_source, opt.out);
       else tok->save(tok_path);
@@ -706,7 +714,8 @@ int main(int argc, char** argv) {
         tok = llm::HfTokenizer::load(tokenizer_source);
         if (opt.vocab && *opt.vocab != tok->vocab_size()) throw std::runtime_error("vocab_size");
         if (tok->eos_id() < 0) throw std::runtime_error("eos_id");
-        std::fprintf(stderr, "loaded Qwen2.5 tokenizer from %s, vocab=%d on %zu %s\n",
+        const char* tok_label = opt.qwen_tokenizer_name == "qwen4" ? "Qwen4" : "Qwen2.5";
+        std::fprintf(stderr, "loaded %s tokenizer from %s, vocab=%d on %zu %s\n", tok_label,
                      tokenizer_source.string().c_str(), tok->vocab_size(), books.size(),
                      opt.chatml ? "documents" : "books");
       } else {
