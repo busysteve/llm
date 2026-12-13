@@ -2,7 +2,7 @@
 
 A C++17 library for small decoder-only language models and a BERT encoder, built beside [`nnCUDA`](../nnCUDA). This tree is the tokenizer, the token dataset, transformer presets, the trainer, an optional reinforcement-learning trainer, the generator, a speech codec that runs text-to-voice and voice-to-text on the same causal model, and a loader for Whisper speech-to-text snapshots.
 
-Public headers live under `include/llm/` and do not include CUDA, HIP, OpenCL, Metal, or SYCL headers. The `llm` target links `nn` and pthread. That library is the CUDA tree [`nnCUDA`](../nnCUDA), the OpenCL tree [`nnCL`](../nnCL), the ROCm tree [`nnROCm`](../nnROCm), the Intel Arc tree [`nnArc`](../nnArc), the Apple AGX tree [`nnAGX`](../nnAGX), or the multithreaded CPU tree [`nnCPU`](../nnCPU).
+Public headers live under `include/llm/` and do not include CUDA, HIP, OpenCL, Metal, or SYCL headers. The `llm` target links `nn` and pthread. That library is the CUDA tree [`nnCUDA`](../nnCUDA), the CUDA and CPU tree [`nnCUDA_CPU`](../nnCUDA_CPU), the OpenCL tree [`nnCL`](../nnCL), the ROCm tree [`nnROCm`](../nnROCm), the Intel Arc tree [`nnArc`](../nnArc), the Apple AGX tree [`nnAGX`](../nnAGX), or the multithreaded CPU tree [`nnCPU`](../nnCPU).
 
 ## Requirements
 
@@ -10,18 +10,20 @@ Public headers live under `include/llm/` and do not include CUDA, HIP, OpenCL, M
 - libcurl and OpenSSL for the `openface` target. CMake skips that target when either is missing. The rest of the build does not need them.
 - One backend checkout next to this tree:
   - CUDA: `../nnCUDA`, plus the CUDA Toolkit and cuDNN that `nn` needs. The architecture defaults to `86`. Pass it as `./build.sh cuda 75`. `CMAKE_CUDA_ARCHITECTURES` is used when that argument is omitted. If the default GCC is newer than 15, `./build.sh` uses `g++-15`.
+  - CUDA/CPU: `../nnCUDA_CPU`, plus the same CUDA Toolkit and cuDNN. `./build.sh cuda_cpu` takes the same architecture argument, as in `./build.sh cuda_cpu 75`. The default keeps every layer on CUDA.
   - OpenCL: `../nnCL`, plus an OpenCL ICD and a GPU. Do not set `RUSTICL_ENABLE`.
   - ROCm: `../nnROCm`, plus hipBLAS and rocBLAS. `CMAKE_HIP_ARCHITECTURES` defaults to `gfx1152`. The HIP compiler is `amdclang++`, not `hipcc`.
   - Arc: `../nnArc`, plus Intel oneAPI DPC++ (`icpx`) and oneMKL SYCL BLAS. Kernels are JIT SPIR-V. There is no architecture flag. `./build.sh arc` exits if `icpx` is missing.
   - AGX: `../nnAGX`, plus Apple Metal. `./build.sh agx` exits on a non-Apple host. The Mac needs Xcode or the Metal command-line tools.
   - CPU: `../nnCPU`, multithreaded C++17 CPU backend with no GPU toolkit or external BLAS required. Set `NN_NUM_THREADS` to control the worker thread count.
 
-`./build.sh cuda` configures against `../nnCUDA`. The optional second argument is the CUDA architecture, as in `./build.sh cuda 75`, and the default is `86`. `./build.sh opencl` configures against `../nnCL`. `./build.sh amd` configures against `../nnROCm`. `./build.sh arc` configures against `../nnArc`. `./build.sh agx` configures against `../nnAGX`. `./build.sh cpu` configures against `../nnCPU`. With no argument, `NN_SOURCE` is used when it is set; otherwise OpenCL is chosen when `../nnCL` is present and `nvcc` is not, or CPU when `../nnCPU` is present and `nvcc` is not. A build directory configured for a different sibling is cleared first. `add_subdirectory(... EXCLUDE_FROM_ALL)` builds `nn` only as a dependency of `llm`, so that project's tests are not part of `all`.
+`./build.sh cuda` configures against `../nnCUDA`. The optional second argument is the CUDA architecture, as in `./build.sh cuda 75`, and the default is `86`. `./build.sh cuda_cpu` configures against `../nnCUDA_CPU` and takes that same architecture argument. `./build.sh opencl` configures against `../nnCL`. `./build.sh amd` configures against `../nnROCm`. `./build.sh arc` configures against `../nnArc`. `./build.sh agx` configures against `../nnAGX`. `./build.sh cpu` configures against `../nnCPU`. With no argument, `NN_SOURCE` is used when it is set; otherwise OpenCL is chosen when `../nnCL` is present and `nvcc` is not, or CPU when `../nnCPU` is present and `nvcc` is not. A build directory configured for a different sibling is cleared first. `add_subdirectory(... EXCLUDE_FROM_ALL)` builds `nn` only as a dependency of `llm`, so that project's tests are not part of `all`.
 
 ```bash
 ./build.sh amd
 # or: ./build.sh opencl
 # or: ./build.sh cuda
+# or: ./build.sh cuda_cpu
 # or: ./build.sh arc
 # or: ./build.sh agx
 # or: ./build.sh cpu
@@ -31,6 +33,7 @@ Pass the GPU architecture when the default cubin would not run. An RTX 2060 is `
 
 ```bash
 ./build.sh cuda 75
+# or: ./build.sh cuda_cpu 75
 ```
 
 The script configures `build/`, builds every example and `llm_tests`, then runs `llm_tests` and `train_tiny`. To build one target after configuring:

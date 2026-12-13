@@ -7,11 +7,12 @@
 | Command | Sibling | Marker |
 |---|---|---|
 | `./build.sh cuda [N]` | `../nnCUDA` | none of the files below. `N` is the CUDA architecture, default `86` |
+| `./build.sh cuda_cpu [N]` | `../nnCUDA_CPU` | `include/nn/place.hpp`. `N` is the CUDA architecture, default `86` |
 | `./build.sh opencl` | `../nnCL` | `src/kernels.cl` |
 | `./build.sh amd` | `../nnROCm` | `src/elementwise.hip` |
 | `./build.sh arc` | `../nnArc` | `src/elementwise.cpp` |
 | `./build.sh agx` | `../nnAGX` | `src/kernels.metal` |
-| `./build.sh cpu` | `../nnCPU` | `src/thread_pool.cpp` |
+| `./build.sh cpu` | `../nnCPU` | `src/thread_pool.cpp` and not `include/nn/place.hpp` |
 
 `add_subdirectory` builds that sibling as `nn_build` with `EXCLUDE_FROM_ALL`, so its tests stay out of this project's `all`. The code structure of `nn` is in that sibling's `docs/code-structure.md`.
 
@@ -148,7 +149,7 @@ The examples are separate executables. They are not part of `libllm.a`. The trai
 | `whisper` | `examples/whisper.cpp` | Transcribe a WAV file with a Whisper snapshot |
 | `pipe` | `examples/pipe.cpp` | Stack `stt`, `text`, and `tts` on stdin and stdout, or over TCP |
 
-`gguf` and `hf` read and write checkpoint bytes themselves. They do not go through `Trainer`. `openface` downloads catalog files over HTTPS and does not go through `Trainer`. On a CUDA build, `llm_tests` defines `LLM_NN_CUDA` and reads an `IndexTensor` with `cudaMemcpy`. The OpenCL, ROCm, Arc, and AGX builds use `IndexTensor::to_host()`.
+`gguf` and `hf` read and write checkpoint bytes themselves. They do not go through `Trainer`. `openface` downloads catalog files over HTTPS and does not go through `Trainer`. On a CUDA or CUDA/CPU build, `llm_tests` defines `LLM_NN_CUDA` and reads an `IndexTensor` with `cudaMemcpy`. The OpenCL, ROCm, Arc, AGX, and CPU builds use `IndexTensor::to_host()`.
 
 See also:
 

@@ -7,6 +7,9 @@
 #   ./build.sh arc      sibling ../nnArc   (Intel Arc, SYCL via icpx, JIT SPIR-V)
 #   ./build.sh agx      sibling ../nnAGX   (Apple AGX, Metal; macOS only)
 #   ./build.sh cpu      sibling ../nnCPU   (Multithreaded CPU-only)
+#   ./build.sh cuda_cpu [N] sibling ../nnCUDA_CPU
+#                        (CUDA nn that can place a suffix of layers on the CPU.
+#                        N is the architecture, as for cuda. The default keeps every layer on CUDA.)
 # With no argument, NN_SOURCE is used when set. Otherwise OpenCL is chosen when
 # ../nnCL is present and nvcc is not, CPU is chosen when ../nnCPU is present and
 # nvcc is not, and CUDA is chosen otherwise.
@@ -15,7 +18,7 @@ set -eu
 cd "$(dirname "$0")"
 
 usage() {
-  echo "usage: ./build.sh [cuda|opencl|amd|arc|agx|cpu] [arch]" >&2
+  echo "usage: ./build.sh [cuda|cuda_cpu|opencl|amd|arc|agx|cpu] [arch]" >&2
   exit 1
 }
 
@@ -30,6 +33,9 @@ nn_source="${NN_SOURCE:-}"
 case "$backend" in
   cuda|nn|nncuda|nnCUDA)
     nn_source="$(CDPATH= cd ../nnCUDA && pwd)"
+    ;;
+  cuda_cpu|cuda-cpu|nncuda_cpu|nnCUDA_CPU)
+    nn_source="$(CDPATH= cd ../nnCUDA_CPU && pwd)"
     ;;
   opencl|nncl|nnCL)
     nn_source="$(CDPATH= cd ../nnCL && pwd)"
@@ -71,7 +77,7 @@ if [ -n "$cuda_arch" ]; then
   esac
   if [ -f "$nn_source/src/kernels.cl" ] || [ -f "$nn_source/src/elementwise.hip" ] ||
      [ -f "$nn_source/src/elementwise.cpp" ] || [ -f "$nn_source/src/kernels.metal" ] ||
-     [ -f "$nn_source/src/thread_pool.cpp" ]; then
+     { [ -f "$nn_source/src/thread_pool.cpp" ] && [ ! -f "$nn_source/include/nn/place.hpp" ]; }; then
     echo "llm: the architecture number is only for the CUDA backend" >&2
     exit 1
   fi
@@ -136,7 +142,7 @@ elif [ -f "$nn_source/src/elementwise.cpp" ]; then
 elif [ -f "$nn_source/src/kernels.metal" ]; then
   echo "llm backend: AGX ($nn_source)"
   cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DNN_SOURCE="$nn_source"
-elif [ -f "$nn_source/src/thread_pool.cpp" ]; then
+elif [ -f "$nn_source/src/thread_pool.cpp" ] && [ ! -f "$nn_source/include/nn/place.hpp" ]; then
   echo "llm backend: CPU ($nn_source)"
   cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DNN_SOURCE="$nn_source"
 else
@@ -167,7 +173,11 @@ else
     fi
   fi
   arch="${cuda_arch:-${CMAKE_CUDA_ARCHITECTURES:-86}}"
-  echo "llm backend: CUDA ($nn_source) arch $arch"
+  cuda_label="CUDA"
+  if [ -f "$nn_source/include/nn/place.hpp" ]; then
+    cuda_label="CUDA/CPU"
+  fi
+  echo "llm backend: $cuda_label ($nn_source) arch $arch"
   cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DNN_SOURCE="$nn_source" \
     -DCMAKE_CUDA_ARCHITECTURES="$arch" \
     -DCMAKE_CXX_COMPILER="$host_cxx" -DCMAKE_CUDA_HOST_COMPILER="$host_cxx"

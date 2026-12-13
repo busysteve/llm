@@ -6,20 +6,23 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-# Sibling checkout of CUDA nnCUDA (../nnCUDA), OpenCL nnCL (../nnCL),
-# ROCm nnROCm (../nnROCm), Arc nnArc (../nnArc), AGX nnAGX (../nnAGX), or CPU nnCPU (../nnCPU).
-# ./build.sh cuda|opencl|amd|arc|agx|cpu sets this. The selected tree's own tests stay out of `all`.
-set(NN_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/../nnCUDA" CACHE PATH "path to CUDA nnCUDA, OpenCL nnCL, ROCm nnROCm, Arc nnArc, AGX nnAGX, or CPU nnCPU")
+# Sibling checkout of CUDA nnCUDA (../nnCUDA), CUDA/CPU nnCUDA_CPU (../nnCUDA_CPU),
+# OpenCL nnCL (../nnCL), ROCm nnROCm (../nnROCm), Arc nnArc (../nnArc),
+# AGX nnAGX (../nnAGX), or CPU nnCPU (../nnCPU).
+# ./build.sh cuda|cuda_cpu|opencl|amd|arc|agx|cpu sets this. The selected tree's own tests stay out of `all`.
+set(NN_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/../nnCUDA" CACHE PATH "path to CUDA nnCUDA, CUDA/CPU nnCUDA_CPU, OpenCL nnCL, ROCm nnROCm, Arc nnArc, AGX nnAGX, or CPU nnCPU")
 if(NOT EXISTS "${NN_SOURCE}/CMakeLists.txt")
   message(FATAL_ERROR "NN_SOURCE has no CMakeLists.txt: ${NN_SOURCE}")
 endif()
 # nnCL ships src/kernels.cl. nnROCm ships elementwise.hip. nnArc ships elementwise.cpp.
-# nnAGX ships src/kernels.metal. nnCPU ships src/thread_pool.cpp. The CUDA tree has none of those.
+# nnAGX ships src/kernels.metal. nnCUDA_CPU ships include/nn/place.hpp.
+# nnCPU ships src/thread_pool.cpp and not place.hpp. The CUDA tree has none of those.
 set(NN_IS_OPENCL FALSE)
 set(NN_IS_ROCM FALSE)
 set(NN_IS_ARC FALSE)
 set(NN_IS_AGX FALSE)
 set(NN_IS_CPU FALSE)
+set(NN_IS_CUDA_CPU FALSE)
 if(EXISTS "${NN_SOURCE}/src/kernels.cl")
   set(NN_IS_OPENCL TRUE)
 elseif(EXISTS "${NN_SOURCE}/src/elementwise.hip")
@@ -28,6 +31,8 @@ elseif(EXISTS "${NN_SOURCE}/src/elementwise.cpp")
   set(NN_IS_ARC TRUE)
 elseif(EXISTS "${NN_SOURCE}/src/kernels.metal")
   set(NN_IS_AGX TRUE)
+elseif(EXISTS "${NN_SOURCE}/include/nn/place.hpp")
+  set(NN_IS_CUDA_CPU TRUE)
 elseif(EXISTS "${NN_SOURCE}/src/thread_pool.cpp")
   set(NN_IS_CPU TRUE)
 endif()
@@ -58,6 +63,8 @@ elseif(NN_IS_ARC)
   message(STATUS "llm backend: Arc (${NN_SOURCE})")
 elseif(NN_IS_AGX)
   message(STATUS "llm backend: AGX (${NN_SOURCE})")
+elseif(NN_IS_CUDA_CPU)
+  message(STATUS "llm backend: CUDA/CPU (${NN_SOURCE})")
 elseif(NN_IS_CPU)
   message(STATUS "llm backend: CPU (${NN_SOURCE})")
 else()

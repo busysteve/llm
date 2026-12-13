@@ -410,7 +410,11 @@ The decoder objective. The input at position `t` is token `t`, and the label is 
 
 ### nn
 
-The neural-net library this tree links. The CMake target is `nn`. The source tree is one of [nnCUDA](#cuda), `nnCL`, `nnROCm`, `nnArc`, or `nnAGX`, chosen by `./build.sh`. `llm` calls it for tensors, layers, the transformer, the loss, and [AdamW](#adamw).
+The neural-net library this tree links. The CMake target is `nn`. The source tree is one of [nnCUDA](#cuda), [nnCUDA_CPU](#nncuda_cpu), `nnCL`, `nnROCm`, `nnArc`, `nnAGX`, or `nnCPU`, chosen by `./build.sh`. `llm` calls it for tensors, layers, the transformer, the loss, and [AdamW](#adamw).
+
+### nnCUDA_CPU
+
+The CUDA backend that can place a suffix of layers on the CPU. `./build.sh cuda_cpu` builds against the sibling tree `nnCUDA_CPU`. The architecture argument matches [CUDA](#cuda), as in `./build.sh cuda_cpu 75`. The default keeps every layer on the GPU.
 
 ### Nucleus sampling
 
