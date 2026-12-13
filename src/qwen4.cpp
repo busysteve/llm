@@ -612,6 +612,24 @@ inline float dot_row(const uint8_t* row_ptr, DType dt, const float* x, int n) {
   fail("dtype");
 }
 
+inline void prefetch_mapped_slice(const MappedTensor& mt, int64_t row_offset, int rows, int cols) {
+#ifdef LLM_NN_CUDA_CPU
+  if (mt.gpu) return;
+#endif
+  if (!mt.data || rows <= 0 || cols <= 0) return;
+  const size_t stride = static_cast<size_t>(cols) * dtype_bytes(mt.dtype);
+  const uintptr_t raw_begin = reinterpret_cast<uintptr_t>(mt.data) + static_cast<size_t>(row_offset) * stride;
+  const size_t len = static_cast<size_t>(rows) * stride;
+  const long page_sz = ::sysconf(_SC_PAGESIZE);
+  if (page_sz <= 0) return;
+  const size_t page = static_cast<size_t>(page_sz);
+  const uintptr_t aligned_begin = raw_begin & ~(page - 1);
+  const uintptr_t aligned_end = (raw_begin + len + page - 1) & ~(page - 1);
+  if (aligned_end > aligned_begin) {
+    ::madvise(reinterpret_cast<void*>(aligned_begin), aligned_end - aligned_begin, MADV_WILLNEED);
+  }
+}
+
 void matvec(ThreadPool& pool, const MappedTensor& w, const float* x, float* y, int rows, int cols,
             int64_t row_offset = 0) {
   const size_t stride = static_cast<size_t>(cols) * dtype_bytes(w.dtype);
@@ -1621,8 +1639,29 @@ struct Model::Impl {
       for (int i = 0; i < K; ++i) weights[static_cast<size_t>(i)] /= wsum;
     }
 
-    // 2. Run ONLY the K selected routed experts.
+    // 2. Prefetch all K selected CPU experts concurrently so NVMe queues them while
+    // the GPU computes the shared expert.
+    for (int i = 0; i < K; ++i) {
+      const int eid = order[static_cast<size_t>(i)];
+      prefetch_mapped_slice(mlp.experts_gate_up, static_cast<int64_t>(eid) * static_cast<int64_t>(2 * F), 2 * F, H);
+      prefetch_mapped_slice(mlp.experts_down, static_cast<int64_t>(eid) * static_cast<int64_t>(H), H, F);
+    }
+
     std::fill(out, out + H, 0.f);
+
+    // 3. Shared expert gated by sigmoid(shared_expert_gate @ x) (overlaps GPU with NVMe prefetch).
+    if (mlp.has_shared) {
+      const int SF = cfg.shared_expert_intermediate_size;
+      const float sh_gate_scale = sigmoid_f(dot_row_f32(mlp.shared_expert_gate.data(), x, H));
+      std::vector<float> sg(static_cast<size_t>(SF));
+      std::vector<float> su(static_cast<size_t>(SF));
+      run_matvec(mlp.shared_gate, x, sg.data(), SF, H);
+      run_matvec(mlp.shared_up, x, su.data(), SF, H);
+      for (int j = 0; j < SF; ++j) sg[static_cast<size_t>(j)] = silu_f(sg[static_cast<size_t>(j)]) * su[static_cast<size_t>(j)];
+      run_matvec_add_scaled(mlp.shared_down, sg.data(), out, H, SF, sh_gate_scale);
+    }
+
+    // 4. Run ONLY the K selected routed experts.
     std::vector<float> gate_up(static_cast<size_t>(2 * F));
     std::vector<float> h_act(static_cast<size_t>(F));
     for (int i = 0; i < K; ++i) {
@@ -1635,18 +1674,6 @@ struct Model::Impl {
         h_act[static_cast<size_t>(j)] = silu_f(gate_up[static_cast<size_t>(j)]) * gate_up[static_cast<size_t>(F + j)];
       }
       run_matvec_add_scaled(mlp.experts_down, h_act.data(), out, H, F, w, dn_row_off);
-    }
-
-    // 3. Shared expert gated by sigmoid(shared_expert_gate @ x).
-    if (mlp.has_shared) {
-      const int SF = cfg.shared_expert_intermediate_size;
-      const float sh_gate_scale = sigmoid_f(dot_row_f32(mlp.shared_expert_gate.data(), x, H));
-      std::vector<float> sg(static_cast<size_t>(SF));
-      std::vector<float> su(static_cast<size_t>(SF));
-      run_matvec(mlp.shared_gate, x, sg.data(), SF, H);
-      run_matvec(mlp.shared_up, x, su.data(), SF, H);
-      for (int j = 0; j < SF; ++j) sg[static_cast<size_t>(j)] = silu_f(sg[static_cast<size_t>(j)]) * su[static_cast<size_t>(j)];
-      run_matvec_add_scaled(mlp.shared_down, sg.data(), out, H, SF, sh_gate_scale);
     }
   }
 
@@ -1838,29 +1865,23 @@ struct Model::Impl {
           }
         }
 
-        // Run active routed experts grouped by eid.
-        std::vector<float> gate_up(static_cast<size_t>(2 * F));
-        std::vector<float> h_act(static_cast<size_t>(F));
+        std::vector<int> active_eids;
+        active_eids.reserve(static_cast<size_t>(E));
         for (int eid = 0; eid < E; ++eid) {
-          const auto& items = buckets[static_cast<size_t>(eid)];
-          if (items.empty()) continue;
-          const int64_t gu_row_off = static_cast<int64_t>(eid) * static_cast<int64_t>(2 * F);
-          const int64_t dn_row_off = static_cast<int64_t>(eid) * static_cast<int64_t>(H);
-          for (const auto& item : items) {
-            const int t = item.first;
-            const float w = item.second;
-            const float* xt = mlp_inputs.data() + static_cast<size_t>(t) * static_cast<size_t>(H);
-            float* ot = mlp_outputs.data() + static_cast<size_t>(t) * static_cast<size_t>(H);
-            run_matvec(layer.mlp.experts_gate_up, xt, gate_up.data(), 2 * F, H, gu_row_off);
-            for (int j = 0; j < F; ++j) {
-              h_act[static_cast<size_t>(j)] =
-                  silu_f(gate_up[static_cast<size_t>(j)]) * gate_up[static_cast<size_t>(F + j)];
-            }
-            run_matvec_add_scaled(layer.mlp.experts_down, h_act.data(), ot, H, F, w, dn_row_off);
-          }
+          if (!buckets[static_cast<size_t>(eid)].empty()) active_eids.push_back(eid);
         }
 
-        // Run shared expert across all T tokens.
+        // Prefetch the first window of active CPU experts while running the GPU shared expert.
+        constexpr size_t kPrefetchWindow = 8;
+        const size_t init_pf = std::min(kPrefetchWindow, active_eids.size());
+        for (size_t idx = 0; idx < init_pf; ++idx) {
+          const int eid = active_eids[idx];
+          prefetch_mapped_slice(layer.mlp.experts_gate_up, static_cast<int64_t>(eid) * static_cast<int64_t>(2 * F),
+                                2 * F, H);
+          prefetch_mapped_slice(layer.mlp.experts_down, static_cast<int64_t>(eid) * static_cast<int64_t>(H), H, F);
+        }
+
+        // Run shared expert across all T tokens (overlaps GPU compute with NVMe prefetch).
         if (layer.mlp.has_shared) {
           const int SF = cfg.shared_expert_intermediate_size;
           std::vector<float> sg(static_cast<size_t>(SF));
@@ -1875,6 +1896,35 @@ struct Model::Impl {
               sg[static_cast<size_t>(j)] = silu_f(sg[static_cast<size_t>(j)]) * su[static_cast<size_t>(j)];
             }
             run_matvec_add_scaled(layer.mlp.shared_down, sg.data(), ot, H, SF, sh_gate_scale);
+          }
+        }
+
+        // Run active routed experts grouped by eid with rolling NVMe prefetch.
+        std::vector<float> gate_up(static_cast<size_t>(2 * F));
+        std::vector<float> h_act(static_cast<size_t>(F));
+        for (size_t idx = 0; idx < active_eids.size(); ++idx) {
+          if (idx + kPrefetchWindow < active_eids.size()) {
+            const int next_eid = active_eids[idx + kPrefetchWindow];
+            prefetch_mapped_slice(layer.mlp.experts_gate_up,
+                                  static_cast<int64_t>(next_eid) * static_cast<int64_t>(2 * F), 2 * F, H);
+            prefetch_mapped_slice(layer.mlp.experts_down, static_cast<int64_t>(next_eid) * static_cast<int64_t>(H),
+                                  H, F);
+          }
+          const int eid = active_eids[idx];
+          const auto& items = buckets[static_cast<size_t>(eid)];
+          const int64_t gu_row_off = static_cast<int64_t>(eid) * static_cast<int64_t>(2 * F);
+          const int64_t dn_row_off = static_cast<int64_t>(eid) * static_cast<int64_t>(H);
+          for (const auto& item : items) {
+            const int t = item.first;
+            const float w = item.second;
+            const float* xt = mlp_inputs.data() + static_cast<size_t>(t) * static_cast<size_t>(H);
+            float* ot = mlp_outputs.data() + static_cast<size_t>(t) * static_cast<size_t>(H);
+            run_matvec(layer.mlp.experts_gate_up, xt, gate_up.data(), 2 * F, H, gu_row_off);
+            for (int j = 0; j < F; ++j) {
+              h_act[static_cast<size_t>(j)] =
+                  silu_f(gate_up[static_cast<size_t>(j)]) * gate_up[static_cast<size_t>(F + j)];
+            }
+            run_matvec_add_scaled(layer.mlp.experts_down, h_act.data(), ot, H, F, w, dn_row_off);
           }
         }
       }
@@ -2358,6 +2408,14 @@ std::unique_ptr<Model> Model::load(nn::Context& ctx, const std::filesystem::path
     }
   }
 #endif
+
+  // Switch large mmap files to random access after sequential GPU weight upload finishes
+  // so sparse MoE and PLE lookups do not trigger wasteful sequential readahead.
+  for (const MmapFile& mf : impl->files) {
+    if (mf.ptr && mf.size >= (1ull << 30)) {
+      ::madvise(mf.ptr, mf.size, MADV_RANDOM);
+    }
+  }
 
   return std::unique_ptr<Model>(new Model(std::move(impl)));
 }
