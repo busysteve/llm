@@ -2,6 +2,7 @@
 #include "llm/data.hpp"
 #include "llm/generate.hpp"
 #include "llm/hf_tokenizer.hpp"
+#include "llm/placement.hpp"
 #include "llm/presets.hpp"
 #include "llm/tokenizer.hpp"
 #include "llm/train.hpp"
@@ -51,6 +52,7 @@ struct Options {
   int seed = 1;
   std::string prompt;
   bool chatml = false;
+  llm::PlacementConfig placement;
 };
 
 volatile std::sig_atomic_t g_stop = 0;
@@ -116,6 +118,8 @@ void usage() {
       "  --top-k N                  default 40 (0 disables)\n"
       "  --top-p FLOAT              default 0.9\n"
       "  --seed N                   default 1\n"
+      "  --cuda-layers auto|N       GPU-first layer count on cuda_cpu (default auto)\n"
+      "  --gpu-memory-mb N          cap GPU memory budget in MiB on cuda_cpu\n"
       "\n"
       "Each new file is encoded with an eos token appended. With --chatml, each\n"
       "document is that string. Without --resume the\n"
@@ -183,6 +187,8 @@ Options parse(int argc, char** argv) {
     else if (flag == "--top-p") opt.top_p = need_float(i, argc, argv);
     else if (flag == "--seed") opt.seed = need_int(i, argc, argv);
     else if (flag == "--chatml") opt.chatml = true;
+    else if (flag == "--cuda-layers") opt.placement.cuda_layers = llm::parse_cuda_layers_arg(need(i, argc, argv));
+    else if (flag == "--gpu-memory-mb") opt.placement.gpu_memory_limit_mb = llm::parse_gpu_memory_mb_arg(need(i, argc, argv));
     else throw std::runtime_error(argv[i]);
   }
   if (help) {
@@ -343,8 +349,12 @@ int main(int argc, char** argv) {
     bool stopped = false;
     {
       nn::Context ctx;
+      llm::configure_context(ctx, opt.placement, /*for_training=*/true);
       nn::Transformer::Loaded loaded = nn::Transformer::load(
           ctx, from_model, opt.resume ? nn::LoadMode::Resume : nn::LoadMode::Inference);
+      if (llm::is_split(loaded.model) || opt.placement.has_explicit_override()) {
+        std::fprintf(stderr, "placement: %s\n", llm::placement_summary(loaded.model).c_str());
+      }
       const nn::TransformerConfig& config =
           std::get<nn::TransformerConfig>(loaded.model.network().config());
       tok->unavailable_ids(config.vocab_size);
@@ -417,6 +427,7 @@ int main(int argc, char** argv) {
     }
 
     nn::Context ctx;
+    llm::configure_context(ctx, opt.placement, /*for_training=*/false);
     const std::unique_ptr<llm::Tokenizer> loaded_tok = llm::Tokenizer::load_directory(opt.out);
     nn::Transformer::Loaded loaded =
         nn::Transformer::load(ctx, model_path, nn::LoadMode::Inference);

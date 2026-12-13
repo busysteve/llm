@@ -10,7 +10,7 @@ Public headers live under `include/llm/` and do not include CUDA, HIP, OpenCL, M
 - libcurl and OpenSSL for the `openface` target. CMake skips that target when either is missing. The rest of the build does not need them.
 - One backend checkout next to this tree:
   - CUDA: `../nnCUDA`, plus the CUDA Toolkit and cuDNN that `nn` needs. The architecture defaults to `86`. Pass it as `./build.sh cuda 75`. `CMAKE_CUDA_ARCHITECTURES` is used when that argument is omitted. If the default GCC is newer than 15, `./build.sh` uses `g++-15`.
-  - CUDA/CPU: `../nnCUDA_CPU`, plus the same CUDA Toolkit and cuDNN. `./build.sh cuda_cpu` takes the same architecture argument, as in `./build.sh cuda_cpu 75`. The default keeps every layer on CUDA.
+  - CUDA/CPU: `../nnCUDA_CPU`, plus the same CUDA Toolkit and cuDNN. `./build.sh cuda_cpu` takes the same architecture argument, as in `./build.sh cuda_cpu 75`. Automatically places layers GPU-first, CPU-second across available GPU memory and CPU memory; pass `--cuda-layers auto|N` or `--gpu-memory-mb N` (or `NN_CUDA_LAYERS` / `NN_CUDA_MEMORY_LIMIT_MB`) to override.
   - OpenCL: `../nnCL`, plus an OpenCL ICD and a GPU. Do not set `RUSTICL_ENABLE`.
   - ROCm: `../nnROCm`, plus hipBLAS and rocBLAS. `CMAKE_HIP_ARCHITECTURES` defaults to `gfx1152`. The HIP compiler is `amdclang++`, not `hipcc`.
   - Arc: `../nnArc`, plus Intel oneAPI DPC++ (`icpx`) and oneMKL SYCL BLAS. Kernels are JIT SPIR-V. There is no architecture flag. `./build.sh arc` exits if `icpx` is missing.

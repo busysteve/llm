@@ -2,6 +2,12 @@
 
 #include "llm/generate.hpp"
 
+#ifdef LLM_NN_CUDA_CPU
+#include "nn/context.hpp"
+#include "nn/place.hpp"
+#include "nn/tensor.hpp"
+#endif
+
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -449,6 +455,9 @@ struct MappedTensor {
   DType dtype = DType::F32;
   std::vector<int64_t> shape;
   int64_t numel = 0;
+#ifdef LLM_NN_CUDA_CPU
+  std::shared_ptr<nn::Tensor> gpu;
+#endif
 };
 
 inline float bf16_to_f32(uint16_t bits) {
@@ -457,6 +466,17 @@ inline float bf16_to_f32(uint16_t bits) {
   std::memcpy(&f, &u, sizeof(f));
   return f;
 }
+
+#ifdef LLM_NN_CUDA_CPU
+inline uint16_t f32_to_bf16_bits(float v) {
+  uint32_t bits = 0;
+  std::memcpy(&bits, &v, sizeof(bits));
+  if ((bits & 0x7f800000u) == 0x7f800000u) return static_cast<uint16_t>(bits >> 16);
+  const uint32_t lsb = (bits >> 16) & 1u;
+  bits += 0x7fffu + lsb;
+  return static_cast<uint16_t>(bits >> 16);
+}
+#endif
 
 inline float f16_to_f32(uint16_t bits) {
   const uint32_t sign = static_cast<uint32_t>(bits & 0x8000u) << 16;
@@ -906,6 +926,140 @@ HyperConnectionWeights load_hc(const std::map<std::string, MappedTensor>& tensor
   return hc;
 }
 
+#ifdef LLM_NN_CUDA_CPU
+size_t gpu_tensor_bytes(const MappedTensor& mt) {
+  if (!mt.data || mt.numel <= 0 || mt.numel > static_cast<int64_t>(std::numeric_limits<int>::max())) return 0;
+  if (mt.dtype == DType::F32) return static_cast<size_t>(mt.numel) * 4u;
+  if (mt.dtype == DType::BF16 || mt.dtype == DType::F16) return static_cast<size_t>(mt.numel) * 2u;
+  return 0;
+}
+
+bool upload_mapped_tensor(nn::Context& ctx, MappedTensor& mt, size_t& uploaded_bytes) {
+  if (!mt.data || mt.numel <= 0 || mt.numel > static_cast<int64_t>(std::numeric_limits<int>::max())) return false;
+  if (mt.gpu) return true;
+  const int n = static_cast<int>(mt.numel);
+  if (mt.dtype == DType::BF16) {
+    auto t = std::make_shared<nn::Tensor>(ctx, std::vector<int>{n}, nn::DType::BFloat16, nn::Place::Cuda);
+    t->copy_from_host_bf16(reinterpret_cast<const uint16_t*>(mt.data), mt.numel);
+    mt.gpu = std::move(t);
+    uploaded_bytes += mt.gpu->bytes();
+  } else if (mt.dtype == DType::F32) {
+    auto t = std::make_shared<nn::Tensor>(ctx, std::vector<int>{n}, nn::DType::Float32, nn::Place::Cuda);
+    t->copy_from_host(reinterpret_cast<const float*>(mt.data), mt.numel);
+    ctx.synchronize();
+    mt.gpu = std::move(t);
+    uploaded_bytes += mt.gpu->bytes();
+  } else if (mt.dtype == DType::F16) {
+    std::vector<uint16_t> bf(static_cast<size_t>(mt.numel));
+    const auto* src = reinterpret_cast<const uint16_t*>(mt.data);
+    for (int64_t i = 0; i < mt.numel; ++i) bf[static_cast<size_t>(i)] = f32_to_bf16_bits(f16_to_f32(src[i]));
+    auto t = std::make_shared<nn::Tensor>(ctx, std::vector<int>{n}, nn::DType::BFloat16, nn::Place::Cuda);
+    t->copy_from_host_bf16(bf.data(), mt.numel);
+    mt.gpu = std::move(t);
+    uploaded_bytes += mt.gpu->bytes();
+  } else {
+    return false;
+  }
+
+  // Release clean mmap page-cache pages for large tensors now resident in VRAM.
+  const size_t src_bytes = static_cast<size_t>(mt.numel) * dtype_bytes(mt.dtype);
+  if (src_bytes >= (1ull << 20)) {
+    const long page_sz = ::sysconf(_SC_PAGESIZE);
+    if (page_sz > 0) {
+      const size_t page = static_cast<size_t>(page_sz);
+      const uintptr_t raw_begin = reinterpret_cast<uintptr_t>(mt.data);
+      const uintptr_t raw_end = raw_begin + src_bytes;
+      const uintptr_t aligned_begin = (raw_begin + page - 1) & ~(page - 1);
+      const uintptr_t aligned_end = raw_end & ~(page - 1);
+      if (aligned_end > aligned_begin) {
+        ::madvise(reinterpret_cast<void*>(aligned_begin), aligned_end - aligned_begin, MADV_DONTNEED);
+      }
+    }
+  }
+  return true;
+}
+
+void collect_hc_tensors(HyperConnectionWeights& hc, std::vector<MappedTensor*>& out) {
+  out.push_back(&hc.input_mix_down);
+  out.push_back(&hc.input_mix_up);
+  if (hc.has_inject) out.push_back(&hc.block_inject);
+}
+
+void collect_layer_dense_tensors(LayerWeights& lw, std::vector<MappedTensor*>& out) {
+  collect_hc_tensors(lw.attn_hc, out);
+  collect_hc_tensors(lw.mlp_hc, out);
+  if (lw.has_ple) {
+    out.push_back(&lw.ple.key_proj);
+    out.push_back(&lw.ple.value_proj);
+  }
+  if (lw.kind == 0u) {
+    out.push_back(&lw.linear_attn.in_proj_qkv);
+    out.push_back(&lw.linear_attn.in_proj_z);
+    out.push_back(&lw.linear_attn.in_proj_a);
+    out.push_back(&lw.linear_attn.in_proj_b);
+    out.push_back(&lw.linear_attn.out_proj);
+  } else {
+    out.push_back(&lw.full_attn.q_proj);
+    out.push_back(&lw.full_attn.k_proj);
+    out.push_back(&lw.full_attn.v_proj);
+    out.push_back(&lw.full_attn.o_proj);
+    if (lw.full_attn.has_indexer) out.push_back(&lw.full_attn.index_qk_proj);
+  }
+  if (lw.mlp.is_moe) {
+    out.push_back(&lw.mlp.gate);
+    if (lw.mlp.has_shared) {
+      out.push_back(&lw.mlp.shared_gate);
+      out.push_back(&lw.mlp.shared_up);
+      out.push_back(&lw.mlp.shared_down);
+    }
+  } else {
+    out.push_back(&lw.mlp.dense_gate);
+    out.push_back(&lw.mlp.dense_up);
+    out.push_back(&lw.mlp.dense_down);
+  }
+}
+
+void collect_layer_moe_tensors(LayerWeights& lw, std::vector<MappedTensor*>& out) {
+  if (!lw.mlp.is_moe) return;
+  out.push_back(&lw.mlp.experts_gate_up);
+  out.push_back(&lw.mlp.experts_down);
+}
+
+size_t sum_gpu_bytes(const std::vector<MappedTensor*>& list) {
+  size_t total = 0;
+  for (const MappedTensor* mt : list) {
+    const size_t b = gpu_tensor_bytes(*mt);
+    if (b == 0) return 0;  // Unsupported shape/dtype for GPU upload.
+    total += b;
+  }
+  return total;
+}
+
+bool try_upload_group(nn::Context& ctx, const std::vector<MappedTensor*>& list, size_t& budget,
+                      size_t& total_uploaded) {
+  const size_t need = sum_gpu_bytes(list);
+  if (need == 0 || need > budget) return false;
+  std::vector<MappedTensor*> uploaded;
+  uploaded.reserve(list.size());
+  size_t group_bytes = 0;
+  try {
+    for (MappedTensor* mt : list) {
+      if (!upload_mapped_tensor(ctx, *mt, group_bytes)) {
+        for (MappedTensor* done : uploaded) done->gpu.reset();
+        return false;
+      }
+      uploaded.push_back(mt);
+    }
+  } catch (...) {
+    for (MappedTensor* done : uploaded) done->gpu.reset();
+    return false;
+  }
+  budget = budget > group_bytes ? (budget - group_bytes) : 0;
+  total_uploaded += group_bytes;
+  return true;
+}
+#endif
+
 }  // namespace
 
 struct Model::State {
@@ -945,6 +1099,54 @@ struct Model::Impl {
   std::vector<LayerWeights> layers;
   std::vector<float> inv_freq;  // [rotary_dim / 2]
   mutable ThreadPool pool;
+#ifdef LLM_NN_CUDA_CPU
+  nn::Context* ctx = nullptr;
+  mutable std::optional<nn::Tensor> gpu_x;
+  mutable std::optional<nn::Tensor> gpu_y;
+  int gpu_dense_layers = 0;
+  int gpu_moe_layers = 0;
+  bool gpu_lm_head = false;
+  size_t gpu_weight_bytes = 0;
+
+  nn::Tensor& ensure_gpu_buf(std::optional<nn::Tensor>& buf, int64_t need) const {
+    if (!buf || buf->numel() < need) {
+      const int64_t cap = std::max<int64_t>(need, buf ? buf->numel() * 2 : 4096);
+      buf.emplace(*ctx, std::vector<int>{static_cast<int>(cap)}, nn::DType::Float32, nn::Place::Cuda);
+    }
+    return *buf;
+  }
+#endif
+
+  void run_matvec(const MappedTensor& w, const float* x, float* y, int rows, int cols,
+                  int64_t row_offset = 0) const {
+#ifdef LLM_NN_CUDA_CPU
+    if (w.gpu && ctx) {
+      nn::Tensor& tx = ensure_gpu_buf(gpu_x, cols);
+      nn::Tensor& ty = ensure_gpu_buf(gpu_y, rows);
+      tx.copy_from_host_prefix(x, cols);
+      nn::matmul_nt(*ctx, tx, *w.gpu, ty, 1, rows, cols, row_offset, 1.f, 0.f);
+      ty.copy_to_host_prefix(y, rows);
+      return;
+    }
+#endif
+    matvec(pool, w, x, y, rows, cols, row_offset);
+  }
+
+  void run_matvec_add_scaled(const MappedTensor& w, const float* x, float* y, int rows, int cols,
+                             float scale, int64_t row_offset = 0) const {
+#ifdef LLM_NN_CUDA_CPU
+    if (w.gpu && ctx) {
+      nn::Tensor& tx = ensure_gpu_buf(gpu_x, cols);
+      nn::Tensor& ty = ensure_gpu_buf(gpu_y, rows);
+      tx.copy_from_host_prefix(x, cols);
+      ty.copy_from_host_prefix(y, rows);
+      nn::matmul_nt(*ctx, tx, *w.gpu, ty, 1, rows, cols, row_offset, scale, 1.f);
+      ty.copy_to_host_prefix(y, rows);
+      return;
+    }
+#endif
+    matvec_add_scaled(pool, w, x, y, rows, cols, scale, row_offset);
+  }
 
   // Scratch buffers for single-token forward pass.
   void compute_rope(int pos, std::vector<float>& cos_out, std::vector<float>& sin_out) const {
@@ -969,11 +1171,11 @@ struct Model::Impl {
     rms_norm_offset(hyper_in, hc.hc_norm.data(), normed.data(), hc_hidden, H, cfg.rms_norm_eps);
 
     std::vector<float> low(static_cast<size_t>(cfg.hc_lowrank));
-    matvec(pool, hc.input_mix_down, normed.data(), low.data(), cfg.hc_lowrank, hc_hidden);
+    run_matvec(hc.input_mix_down, normed.data(), low.data(), cfg.hc_lowrank, hc_hidden);
     for (int i = 0; i < cfg.hc_lowrank; ++i) low[static_cast<size_t>(i)] = silu_f(low[static_cast<size_t>(i)] * inv_c);
 
     std::vector<float> gate(static_cast<size_t>(hc_hidden));
-    matvec(pool, hc.input_mix_up, low.data(), gate.data(), hc_hidden, cfg.hc_lowrank);
+    run_matvec(hc.input_mix_up, low.data(), gate.data(), hc_hidden, cfg.hc_lowrank);
 
     std::fill(mixed_out, mixed_out + H, 0.f);
     for (int s = 0; s < C; ++s) {
@@ -985,7 +1187,7 @@ struct Model::Impl {
     for (int i = 0; i < H; ++i) mixed_out[i] *= inv_c;
 
     if (hc.has_inject && inject_out) {
-      matvec(pool, hc.block_inject, normed.data(), inject_out, C, hc_hidden);
+      run_matvec(hc.block_inject, normed.data(), inject_out, C, hc_hidden);
       for (int s = 0; s < C; ++s) inject_out[s] = 2.f * sigmoid_f(inject_out[s] * inv_c);
     }
   }
@@ -1059,8 +1261,8 @@ struct Model::Impl {
     // 3. Project to keys [hc_hidden] and shared value [H], compute stream gates.
     std::vector<float> key_raw(static_cast<size_t>(hc_hidden));
     std::vector<float> val(static_cast<size_t>(H));
-    matvec(pool, ple.key_proj, emb.data(), key_raw.data(), hc_hidden, cfg.ple_embed_dim);
-    matvec(pool, ple.value_proj, emb.data(), val.data(), H, cfg.ple_embed_dim);
+    run_matvec(ple.key_proj, emb.data(), key_raw.data(), hc_hidden, cfg.ple_embed_dim);
+    run_matvec(ple.value_proj, emb.data(), val.data(), H, cfg.ple_embed_dim);
 
     std::vector<float> key_n(static_cast<size_t>(hc_hidden));
     std::vector<float> query_n(static_cast<size_t>(hc_hidden));
@@ -1127,10 +1329,10 @@ struct Model::Impl {
     std::vector<float> z(static_cast<size_t>(val_dim));
     std::vector<float> a(static_cast<size_t>(nv));
     std::vector<float> b(static_cast<size_t>(nv));
-    matvec(pool, la.in_proj_qkv, x, qkv.data(), conv_dim, H);
-    matvec(pool, la.in_proj_z, x, z.data(), val_dim, H);
-    matvec(pool, la.in_proj_a, x, a.data(), nv, H);
-    matvec(pool, la.in_proj_b, x, b.data(), nv, H);
+    run_matvec(la.in_proj_qkv, x, qkv.data(), conv_dim, H);
+    run_matvec(la.in_proj_z, x, z.data(), val_dim, H);
+    run_matvec(la.in_proj_a, x, a.data(), nv, H);
+    run_matvec(la.in_proj_b, x, b.data(), nv, H);
 
     // Causal depthwise conv1d + SiLU.
     std::vector<float> conv_out(static_cast<size_t>(conv_dim));
@@ -1218,7 +1420,7 @@ struct Model::Impl {
       rms_norm_gated(raw_o.data(), zh, la.norm.data(), oh, dv, cfg.rms_norm_eps, cfg.linear_output_gate_sigmoid);
     });
 
-    matvec(pool, la.out_proj, o_all.data(), out, H, val_dim);
+    run_matvec(la.out_proj, o_all.data(), out, H, val_dim);
   }
 
   void run_full_attn(const FullAttnWeights& fa, Model::State::FullState& st, const float* x, int pos,
@@ -1233,9 +1435,9 @@ struct Model::Impl {
     std::vector<float> qg(static_cast<size_t>(q_dim * 2));
     std::vector<float> k_cur(static_cast<size_t>(kv_dim));
     std::vector<float> v_cur(static_cast<size_t>(kv_dim));
-    matvec(pool, fa.q_proj, x, qg.data(), q_dim * 2, H);
-    matvec(pool, fa.k_proj, x, k_cur.data(), kv_dim, H);
-    matvec(pool, fa.v_proj, x, v_cur.data(), kv_dim, H);
+    run_matvec(fa.q_proj, x, qg.data(), q_dim * 2, H);
+    run_matvec(fa.k_proj, x, k_cur.data(), kv_dim, H);
+    run_matvec(fa.v_proj, x, v_cur.data(), kv_dim, H);
 
     // Split per-head [q_h, gate_h] and apply q_norm + partial RoPE.
     std::vector<float> q_cur(static_cast<size_t>(q_dim));
@@ -1272,7 +1474,7 @@ struct Model::Impl {
       const int idx_rope = std::min(rotary_dim, idx_hd);
 
       std::vector<float> idx_qk(static_cast<size_t>(idx_total));
-      matvec(pool, fa.index_qk_proj, x, idx_qk.data(), idx_total, H);
+      run_matvec(fa.index_qk_proj, x, idx_qk.data(), idx_total, H);
       float* idx_q = idx_qk.data();
       float* idx_k = idx_qk.data() + idx_nh * idx_hd;
       for (int h = 0; h < idx_nh; ++h) {
@@ -1370,7 +1572,7 @@ struct Model::Impl {
       for (int d = 0; d < hd; ++d) oh[d] *= sigmoid_f(gh[d]);
     });
 
-    matvec(pool, fa.o_proj, attn_out.data(), out, H, q_dim);
+    run_matvec(fa.o_proj, attn_out.data(), out, H, q_dim);
     (void)pos;
   }
 
@@ -1380,10 +1582,10 @@ struct Model::Impl {
       const int F = cfg.moe_intermediate_size;
       std::vector<float> gate(static_cast<size_t>(F));
       std::vector<float> up(static_cast<size_t>(F));
-      matvec(pool, mlp.dense_gate, x, gate.data(), F, H);
-      matvec(pool, mlp.dense_up, x, up.data(), F, H);
+      run_matvec(mlp.dense_gate, x, gate.data(), F, H);
+      run_matvec(mlp.dense_up, x, up.data(), F, H);
       for (int i = 0; i < F; ++i) gate[static_cast<size_t>(i)] = silu_f(gate[static_cast<size_t>(i)]) * up[static_cast<size_t>(i)];
-      matvec(pool, mlp.dense_down, gate.data(), out, H, F);
+      run_matvec(mlp.dense_down, gate.data(), out, H, F);
       return;
     }
 
@@ -1393,7 +1595,7 @@ struct Model::Impl {
 
     // 1. Router logits -> FP32 softmax -> top-K -> normalize weights.
     std::vector<float> router(static_cast<size_t>(E));
-    matvec(pool, mlp.gate, x, router.data(), E, H);
+    run_matvec(mlp.gate, x, router.data(), E, H);
     float max_r = -std::numeric_limits<float>::infinity();
     for (int e = 0; e < E; ++e) {
       if (router[static_cast<size_t>(e)] > max_r) max_r = router[static_cast<size_t>(e)];
@@ -1428,11 +1630,11 @@ struct Model::Impl {
       const float w = weights[static_cast<size_t>(i)];
       const int64_t gu_row_off = static_cast<int64_t>(eid) * static_cast<int64_t>(2 * F);
       const int64_t dn_row_off = static_cast<int64_t>(eid) * static_cast<int64_t>(H);
-      matvec(pool, mlp.experts_gate_up, x, gate_up.data(), 2 * F, H, gu_row_off);
+      run_matvec(mlp.experts_gate_up, x, gate_up.data(), 2 * F, H, gu_row_off);
       for (int j = 0; j < F; ++j) {
         h_act[static_cast<size_t>(j)] = silu_f(gate_up[static_cast<size_t>(j)]) * gate_up[static_cast<size_t>(F + j)];
       }
-      matvec_add_scaled(pool, mlp.experts_down, h_act.data(), out, H, F, w, dn_row_off);
+      run_matvec_add_scaled(mlp.experts_down, h_act.data(), out, H, F, w, dn_row_off);
     }
 
     // 3. Shared expert gated by sigmoid(shared_expert_gate @ x).
@@ -1441,10 +1643,10 @@ struct Model::Impl {
       const float sh_gate_scale = sigmoid_f(dot_row_f32(mlp.shared_expert_gate.data(), x, H));
       std::vector<float> sg(static_cast<size_t>(SF));
       std::vector<float> su(static_cast<size_t>(SF));
-      matvec(pool, mlp.shared_gate, x, sg.data(), SF, H);
-      matvec(pool, mlp.shared_up, x, su.data(), SF, H);
+      run_matvec(mlp.shared_gate, x, sg.data(), SF, H);
+      run_matvec(mlp.shared_up, x, su.data(), SF, H);
       for (int j = 0; j < SF; ++j) sg[static_cast<size_t>(j)] = silu_f(sg[static_cast<size_t>(j)]) * su[static_cast<size_t>(j)];
-      matvec_add_scaled(pool, mlp.shared_down, sg.data(), out, H, SF, sh_gate_scale);
+      run_matvec_add_scaled(mlp.shared_down, sg.data(), out, H, SF, sh_gate_scale);
     }
   }
 
@@ -1508,7 +1710,7 @@ struct Model::Impl {
     run_hc_mix(final_hc, hyper.data(), final_h.data(), nullptr);
 
     std::vector<float> logits(static_cast<size_t>(cfg.vocab_size));
-    matvec(pool, lm_head, final_h.data(), logits.data(), cfg.vocab_size, H);
+    run_matvec(lm_head, final_h.data(), logits.data(), cfg.vocab_size, H);
     return logits;
   }
 
@@ -1611,7 +1813,7 @@ struct Model::Impl {
         std::vector<int> order(static_cast<size_t>(E));
         for (int t = 0; t < T; ++t) {
           const float* xt = mlp_inputs.data() + static_cast<size_t>(t) * static_cast<size_t>(H);
-          matvec(pool, layer.mlp.gate, xt, router.data(), E, H);
+          run_matvec(layer.mlp.gate, xt, router.data(), E, H);
           float max_r = -std::numeric_limits<float>::infinity();
           for (int e = 0; e < E; ++e) {
             if (router[static_cast<size_t>(e)] > max_r) max_r = router[static_cast<size_t>(e)];
@@ -1649,12 +1851,12 @@ struct Model::Impl {
             const float w = item.second;
             const float* xt = mlp_inputs.data() + static_cast<size_t>(t) * static_cast<size_t>(H);
             float* ot = mlp_outputs.data() + static_cast<size_t>(t) * static_cast<size_t>(H);
-            matvec(pool, layer.mlp.experts_gate_up, xt, gate_up.data(), 2 * F, H, gu_row_off);
+            run_matvec(layer.mlp.experts_gate_up, xt, gate_up.data(), 2 * F, H, gu_row_off);
             for (int j = 0; j < F; ++j) {
               h_act[static_cast<size_t>(j)] =
                   silu_f(gate_up[static_cast<size_t>(j)]) * gate_up[static_cast<size_t>(F + j)];
             }
-            matvec_add_scaled(pool, layer.mlp.experts_down, h_act.data(), ot, H, F, w, dn_row_off);
+            run_matvec_add_scaled(layer.mlp.experts_down, h_act.data(), ot, H, F, w, dn_row_off);
           }
         }
 
@@ -1667,12 +1869,12 @@ struct Model::Impl {
             const float* xt = mlp_inputs.data() + static_cast<size_t>(t) * static_cast<size_t>(H);
             float* ot = mlp_outputs.data() + static_cast<size_t>(t) * static_cast<size_t>(H);
             const float sh_gate_scale = sigmoid_f(dot_row_f32(layer.mlp.shared_expert_gate.data(), xt, H));
-            matvec(pool, layer.mlp.shared_gate, xt, sg.data(), SF, H);
-            matvec(pool, layer.mlp.shared_up, xt, su.data(), SF, H);
+            run_matvec(layer.mlp.shared_gate, xt, sg.data(), SF, H);
+            run_matvec(layer.mlp.shared_up, xt, su.data(), SF, H);
             for (int j = 0; j < SF; ++j) {
               sg[static_cast<size_t>(j)] = silu_f(sg[static_cast<size_t>(j)]) * su[static_cast<size_t>(j)];
             }
-            matvec_add_scaled(pool, layer.mlp.shared_down, sg.data(), ot, H, SF, sh_gate_scale);
+            run_matvec_add_scaled(layer.mlp.shared_down, sg.data(), ot, H, SF, sh_gate_scale);
           }
         }
       }
@@ -1692,7 +1894,7 @@ struct Model::Impl {
                nullptr);
 
     std::vector<float> logits(static_cast<size_t>(cfg.vocab_size));
-    matvec(pool, lm_head, final_h.data(), logits.data(), cfg.vocab_size, H);
+    run_matvec(lm_head, final_h.data(), logits.data(), cfg.vocab_size, H);
     return logits;
   }
 };
@@ -1737,7 +1939,47 @@ const Config& Model::config() const { return impl_->cfg; }
 int Model::vocab_size() const { return impl_->cfg.vocab_size; }
 int Model::max_seq_len() const { return impl_->cfg.max_position_embeddings; }
 
-std::unique_ptr<Model> Model::load(nn::Context&, const std::filesystem::path& dir) {
+bool Model::is_split() const {
+#ifdef LLM_NN_CUDA_CPU
+  const int total = impl_->cfg.num_hidden_layers;
+  const bool has_moe = impl_->cfg.num_experts > 0;
+  return impl_->gpu_dense_layers < total || !impl_->gpu_lm_head ||
+         (has_moe && impl_->gpu_moe_layers < total);
+#else
+  return false;
+#endif
+}
+
+std::string Model::placement_summary() const {
+#ifdef LLM_NN_CUDA_CPU
+  const int total = impl_->cfg.num_hidden_layers;
+  const bool has_moe = impl_->cfg.num_experts > 0;
+  const size_t mb = (impl_->gpu_weight_bytes + (512ull << 10)) >> 20;
+  std::string out = std::to_string(impl_->gpu_dense_layers) + "/" + std::to_string(total) + " dense";
+  if (has_moe && impl_->gpu_moe_layers > 0) {
+    out += " + " + std::to_string(impl_->gpu_moe_layers) + "/" + std::to_string(total) + " MoE";
+  }
+  out += " layers";
+  if (impl_->gpu_lm_head) out += " + lm_head";
+  out += " on CUDA (" + std::to_string(mb) + " MiB), ";
+  const int cpu_dense = total - impl_->gpu_dense_layers;
+  if (has_moe) {
+    const int cpu_moe = total - impl_->gpu_moe_layers;
+    out += std::to_string(cpu_dense) + "/" + std::to_string(total) + " dense + " +
+           std::to_string(cpu_moe) + "/" + std::to_string(total) + " MoE layers";
+  } else {
+    out += std::to_string(cpu_dense) + "/" + std::to_string(total) + " dense layers";
+  }
+  if (!impl_->gpu_lm_head) out += " + lm_head";
+  out += " on CPU";
+  return out;
+#else
+  return "CPU mmap";
+#endif
+}
+
+std::unique_ptr<Model> Model::load(nn::Context& ctx, const std::filesystem::path& dir) {
+  (void)ctx;
   if (!std::filesystem::is_directory(dir)) fail("model");
   auto impl = std::make_unique<Impl>();
   std::map<std::string, MappedTensor> tensors;
@@ -2038,6 +2280,84 @@ std::unique_ptr<Model> Model::load(nn::Context&, const std::filesystem::path& di
       lw.mlp.dense_down = need_tensor(tensors, mp + "down_proj.weight", {c.hidden_size, c.moe_intermediate_size});
     }
   }
+
+#ifdef LLM_NN_CUDA_CPU
+  impl->ctx = &ctx;
+  const int override_layers = ctx.cuda_layers_override();
+  if (override_layers != 0) {
+    const size_t avail = ctx.available_cuda_bytes();
+    const int64_t max_x = std::max<int64_t>({
+        static_cast<int64_t>(c.hc_count) * c.hidden_size,
+        static_cast<int64_t>(c.ple_embed_dim),
+        static_cast<int64_t>(c.linear_num_value_heads) * c.linear_value_head_dim,
+        static_cast<int64_t>(c.num_attention_heads) * c.head_dim,
+        static_cast<int64_t>(c.moe_intermediate_size),
+        static_cast<int64_t>(c.shared_expert_intermediate_size),
+    });
+    const int64_t max_y = std::max<int64_t>({
+        static_cast<int64_t>(c.vocab_size),
+        static_cast<int64_t>(c.hc_count) * c.hidden_size,
+        static_cast<int64_t>(2) * c.linear_num_key_heads * c.linear_key_head_dim +
+            static_cast<int64_t>(c.linear_num_value_heads) * c.linear_value_head_dim,
+        static_cast<int64_t>(2) * c.num_attention_heads * c.head_dim,
+        static_cast<int64_t>(2) * c.moe_intermediate_size,
+    });
+    const size_t min_scratch = static_cast<size_t>(max_x + max_y) * sizeof(float);
+    const size_t scratch_reserve = std::max(min_scratch, std::min<size_t>(avail / 8, 64ull << 20));
+    size_t budget = avail > scratch_reserve ? (avail - scratch_reserve) : 0;
+
+    if (budget > 0) {
+      const int max_layers =
+          override_layers > 0 ? std::min(override_layers, c.num_hidden_layers) : c.num_hidden_layers;
+      const bool allow_head = (override_layers < 0) || (override_layers >= c.num_hidden_layers);
+
+      // In auto mode, prioritize final_hc + lm_head first because lm_head runs on every
+      // generated token over the full vocabulary; then pack prefix dense layers 0..L-1,
+      // and finally pack prefix MoE expert layers 0..E-1 with any remaining VRAM.
+      if (allow_head && override_layers < 0) {
+        std::vector<MappedTensor*> head_group;
+        collect_hc_tensors(impl->final_hc, head_group);
+        head_group.push_back(&impl->lm_head);
+        if (try_upload_group(ctx, head_group, budget, impl->gpu_weight_bytes)) {
+          impl->gpu_lm_head = true;
+        }
+      }
+
+      for (int l = 0; l < max_layers; ++l) {
+        std::vector<MappedTensor*> dense_group;
+        collect_layer_dense_tensors(impl->layers[static_cast<size_t>(l)], dense_group);
+        if (!try_upload_group(ctx, dense_group, budget, impl->gpu_weight_bytes)) break;
+        impl->gpu_dense_layers = l + 1;
+      }
+
+      if (allow_head && !impl->gpu_lm_head) {
+        std::vector<MappedTensor*> head_group;
+        collect_hc_tensors(impl->final_hc, head_group);
+        head_group.push_back(&impl->lm_head);
+        if (try_upload_group(ctx, head_group, budget, impl->gpu_weight_bytes)) {
+          impl->gpu_lm_head = true;
+        }
+      }
+
+      if (c.num_experts > 0 && impl->gpu_dense_layers > 0) {
+        const int max_moe = std::min(max_layers, impl->gpu_dense_layers);
+        for (int l = 0; l < max_moe; ++l) {
+          std::vector<MappedTensor*> moe_group;
+          collect_layer_moe_tensors(impl->layers[static_cast<size_t>(l)], moe_group);
+          if (!try_upload_group(ctx, moe_group, budget, impl->gpu_weight_bytes)) break;
+          impl->gpu_moe_layers = l + 1;
+        }
+      }
+
+      if (impl->gpu_weight_bytes > 0) {
+        impl->gpu_x.emplace(ctx, std::vector<int>{static_cast<int>(max_x)}, nn::DType::Float32,
+                            nn::Place::Cuda);
+        impl->gpu_y.emplace(ctx, std::vector<int>{static_cast<int>(max_y)}, nn::DType::Float32,
+                            nn::Place::Cuda);
+      }
+    }
+  }
+#endif
 
   return std::unique_ptr<Model>(new Model(std::move(impl)));
 }

@@ -1,5 +1,6 @@
 #include "llm/chat_template.hpp"
 #include "llm/generate.hpp"
+#include "llm/placement.hpp"
 #include "llm/qwen4.hpp"
 #include "llm/tokenizer.hpp"
 #include "tcp_stream.hpp"
@@ -41,6 +42,7 @@ struct Options {
   std::optional<tcp_stream::Endpoint> from;
   std::optional<tcp_stream::Endpoint> to;
   bool keep_open = false;
+  llm::PlacementConfig placement;
 };
 
 void usage() {
@@ -77,6 +79,8 @@ void usage() {
       "  --from HOST PORT               listen on TCP and read lines from one connection\n"
       "  --to HOST PORT                 connect over TCP and write reply lines\n"
       "  --keep-open                    keep TCP listener open and reconnect --to automatically\n"
+      "  --cuda-layers auto|N           GPU-first layer count on cuda_cpu (default auto)\n"
+      "  --gpu-memory-mb N              cap GPU memory budget in MiB on cuda_cpu\n"
       "\n"
       "--from and --to stream raw newline-delimited UTF-8 lines (no you>/model>\n"
       "prefixes on the TCP stream). With both, chat listens, connects downstream,\n"
@@ -188,6 +192,10 @@ Options parse(int argc, char** argv) {
       opt.to = tcp_stream::make_endpoint(host, port, "connect");
     } else if (flag == "--keep-open") {
       opt.keep_open = true;
+    } else if (flag == "--cuda-layers") {
+      opt.placement.cuda_layers = llm::parse_cuda_layers_arg(need(i, argc, argv));
+    } else if (flag == "--gpu-memory-mb") {
+      opt.placement.gpu_memory_limit_mb = llm::parse_gpu_memory_mb_arg(need(i, argc, argv));
     } else throw std::runtime_error(argv[i]);
   }
   if (help) {
@@ -343,6 +351,7 @@ int main(int argc, char** argv) {
     const auto tok = llm::Tokenizer::load_directory(opt.model);
 
     nn::Context ctx;
+    llm::configure_context(ctx, opt.placement, /*for_training=*/false);
     std::unique_ptr<nn::Transformer::Loaded> loaded;
     std::unique_ptr<llm::Generator> generator;
     std::unique_ptr<llm::qwen4::Model> qwen4_model;
@@ -352,6 +361,9 @@ int main(int argc, char** argv) {
 
     if (llm::qwen4::is_qwen4_directory(opt.model)) {
       qwen4_model = llm::qwen4::Model::load(ctx, opt.model);
+      if (qwen4_model->is_split() || opt.placement.has_explicit_override()) {
+        std::fprintf(stderr, "chat: %s\n", qwen4_model->placement_summary().c_str());
+      }
       engine.qwen4 = qwen4_model.get();
       max_seq_len = qwen4_model->max_seq_len();
     } else {
@@ -359,6 +371,9 @@ int main(int argc, char** argv) {
       if (!std::filesystem::is_regular_file(model_path)) throw std::runtime_error("model");
       loaded = std::make_unique<nn::Transformer::Loaded>(
           nn::Transformer::load(ctx, model_path, nn::LoadMode::Inference));
+      if (llm::is_split(loaded->model) || opt.placement.has_explicit_override()) {
+        std::fprintf(stderr, "chat: %s\n", llm::placement_summary(loaded->model).c_str());
+      }
       const nn::TransformerConfig& config =
           std::get<nn::TransformerConfig>(loaded->model.network().config());
       generator = std::make_unique<llm::Generator>(ctx, loaded->model, *tok);

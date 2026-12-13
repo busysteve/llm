@@ -1,3 +1,4 @@
+#include "llm/placement.hpp"
 #include "llm/presets.hpp"
 #include "llm/rl.hpp"
 #include "llm/tokenizer.hpp"
@@ -43,6 +44,7 @@ struct Options {
   int top_k = 0;
   float top_p = 1.f;
   int seed = 1;
+  llm::PlacementConfig placement;
 };
 
 volatile std::sig_atomic_t g_stop = 0;
@@ -98,6 +100,8 @@ void usage() {
       "  --top-k N                  default 0 (disables)\n"
       "  --top-p FLOAT              default 1\n"
       "  --seed N                   default 1\n"
+      "  --cuda-layers auto|N       GPU-first layer count on cuda_cpu (default auto)\n"
+      "  --gpu-memory-mb N          cap GPU memory budget in MiB on cuda_cpu\n"
       "\n"
       "The policy loads without optimizer state and builds a fresh AdamW. The\n"
       "cosine floor is one tenth of --lr. A positive --kl loads a second copy of\n"
@@ -157,6 +161,8 @@ Options parse(int argc, char** argv) {
     else if (flag == "--top-k") opt.top_k = need_int(i, argc, argv);
     else if (flag == "--top-p") opt.top_p = need_float(i, argc, argv);
     else if (flag == "--seed") opt.seed = need_int(i, argc, argv);
+    else if (flag == "--cuda-layers") opt.placement.cuda_layers = llm::parse_cuda_layers_arg(need(i, argc, argv));
+    else if (flag == "--gpu-memory-mb") opt.placement.gpu_memory_limit_mb = llm::parse_gpu_memory_mb_arg(need(i, argc, argv));
     else throw std::runtime_error(argv[i]);
   }
   if (help) {
@@ -226,7 +232,11 @@ int main(int argc, char** argv) {
     const std::filesystem::path model_path = opt.out / "model.bin";
 
     nn::Context ctx;
+    llm::configure_context(ctx, opt.placement, /*for_training=*/true);
     nn::Transformer::Loaded policy = nn::Transformer::load(ctx, from_model, nn::LoadMode::Inference);
+    if (llm::is_split(policy.model) || opt.placement.has_explicit_override()) {
+      std::fprintf(stderr, "placement: %s\n", llm::placement_summary(policy.model).c_str());
+    }
     const nn::TransformerConfig& config =
         std::get<nn::TransformerConfig>(policy.model.network().config());
     tok->unavailable_ids(config.vocab_size);
@@ -238,6 +248,7 @@ int main(int argc, char** argv) {
     std::optional<nn::Transformer::Loaded> frozen;
     nn::Transformer* reference = nullptr;
     if (opt.kl > 0.f) {
+      llm::configure_context(ctx, opt.placement, /*for_training=*/false);
       frozen.emplace(nn::Transformer::load(ctx, from_model, nn::LoadMode::Inference));
       reference = &frozen->model;
       std::fprintf(stderr, "frozen reference\n");

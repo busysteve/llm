@@ -346,5 +346,60 @@ void run_qwen4_tests() {
   const std::string out2 = m_hf->generate(*tok, "ab", gen, rng2);
   CHECK(out1 == out2);
 
+#ifdef LLM_NN_CUDA_CPU
+  // Verify GPU-first, CPU-second placement modes (CPU-only, 1-layer split, memory-budgeted split,
+  // and full GPU) all produce matching logits and respect cuda_memory_limit.
+  {
+    nn::Context cpu_ctx;
+    cpu_ctx.set_cuda_layers_override(0);
+    auto m_cpu = llm::qwen4::Model::load(cpu_ctx, bin_dir);
+    CHECK(cpu_ctx.cuda_allocated_bytes() == 0);
+    CHECK(m_cpu->is_split());
+    auto st_cpu = m_cpu->create_state();
+    const std::vector<float> logits_cpu = m_cpu->prefill(full_seq, *st_cpu);
+    for (size_t i = 0; i < 12; ++i) {
+      CHECK(std::fabs(logits_cpu[i] - logits_bin[i]) < 1e-4f);
+    }
+
+    // 1-layer split: layer 0 on CUDA, layer 1 + lm_head on CPU.
+    nn::Context split_ctx;
+    split_ctx.set_cuda_layers_override(1);
+    auto m_split = llm::qwen4::Model::load(split_ctx, bin_dir);
+    CHECK(split_ctx.cuda_allocated_bytes() > 0);
+    CHECK(m_split->is_split());
+    CHECK(m_split->placement_summary().find("1/2 dense") != std::string::npos);
+    auto st_split = m_split->create_state();
+    const std::vector<float> logits_split = m_split->prefill(full_seq, *st_split);
+    for (size_t i = 0; i < 12; ++i) {
+      CHECK(std::fabs(logits_split[i] - logits_cpu[i]) < 1e-4f);
+    }
+
+    // Full GPU load (all dense + MoE + lm_head fit in VRAM).
+    nn::Context full_ctx;
+    auto m_full = llm::qwen4::Model::load(full_ctx, bin_dir);
+    CHECK(full_ctx.cuda_allocated_bytes() > split_ctx.cuda_allocated_bytes());
+    CHECK(!m_full->is_split());
+    auto st_full = m_full->create_state();
+    const std::vector<float> logits_full = m_full->prefill(full_seq, *st_full);
+    for (size_t i = 0; i < 12; ++i) {
+      CHECK(std::fabs(logits_full[i] - logits_cpu[i]) < 1e-4f);
+    }
+
+    // Memory-budgeted auto-split: give enough VRAM for lm_head + ~1 dense layer, not all layers.
+    const size_t tight_limit = split_ctx.cuda_allocated_bytes() + 1024;
+    nn::Context tight_ctx;
+    tight_ctx.set_cuda_memory_limit(tight_limit);
+    auto m_tight = llm::qwen4::Model::load(tight_ctx, bin_dir);
+    CHECK(tight_ctx.cuda_allocated_bytes() > 0);
+    CHECK(tight_ctx.cuda_allocated_bytes() <= tight_limit);
+    CHECK(m_tight->is_split());
+    auto st_tight = m_tight->create_state();
+    const std::vector<float> logits_tight = m_tight->prefill(full_seq, *st_tight);
+    for (size_t i = 0; i < 12; ++i) {
+      CHECK(std::fabs(logits_tight[i] - logits_cpu[i]) < 1e-4f);
+    }
+  }
+#endif
+
   std::filesystem::remove_all(root);
 }

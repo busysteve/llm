@@ -3,6 +3,7 @@
 #include "llm/data.hpp"
 #include "llm/generate.hpp"
 #include "llm/hf_tokenizer.hpp"
+#include "llm/placement.hpp"
 #include "llm/presets.hpp"
 #include "llm/train.hpp"
 
@@ -78,6 +79,7 @@ struct Options {
   std::optional<int> max_seq;
   std::optional<int> kv_heads;
   std::optional<int> head_dim;
+  llm::PlacementConfig placement;
 };
 
 nn::TransformerConfig model_config(const Options& opt, int vocab);
@@ -208,6 +210,8 @@ void usage() {
       "  --chatml                   each input is ChatML. A blank line\n"
       "                             separates documents. Each document gets\n"
       "                             its own eos token.\n"
+      "  --cuda-layers auto|N       GPU-first layer count on cuda_cpu (default auto)\n"
+      "  --gpu-memory-mb N          cap GPU memory budget in MiB on cuda_cpu\n"
       "\n"
       "Each book is one tokenizer string, then encoded with an eos token appended.\n"
       "With --chatml, each document is that string. The default continuation\n"
@@ -326,6 +330,8 @@ Options parse(int argc, char** argv) {
     else if (flag == "--tokenize-only") opt.tokenize_only = true;
     else if (flag == "--stdin") opt.from_stdin = true;
     else if (flag == "--chatml") opt.chatml = true;
+    else if (flag == "--cuda-layers") opt.placement.cuda_layers = llm::parse_cuda_layers_arg(need(i, argc, argv));
+    else if (flag == "--gpu-memory-mb") opt.placement.gpu_memory_limit_mb = llm::parse_gpu_memory_mb_arg(need(i, argc, argv));
     else throw std::runtime_error(argv[i]);
   }
   if (help) {
@@ -870,6 +876,7 @@ int main(int argc, char** argv) {
       }
 
       nn::Context ctx;
+      llm::configure_context(ctx, opt.placement, /*for_training=*/true);
       std::optional<nn::Transformer> fresh;
       std::optional<nn::Transformer::Loaded> loaded;
       nn::Transformer* model = nullptr;
@@ -890,6 +897,9 @@ int main(int argc, char** argv) {
         model = &*fresh;
         fresh_opt.emplace(llm::adamw_groups(*model, 0.1f), opt.lr, 0.9f, 0.95f, 1e-8f);
         optimizer = &*fresh_opt;
+      }
+      if (llm::is_split(*model) || opt.placement.has_explicit_override()) {
+        std::fprintf(stderr, "placement: %s\n", llm::placement_summary(*model).c_str());
       }
 
       // --steps / --epochs sets the total schedule length. A finished checkpoint is left as it is.
@@ -972,6 +982,7 @@ int main(int argc, char** argv) {
     }
 
     nn::Context ctx;
+    llm::configure_context(ctx, opt.placement, /*for_training=*/false);
     const std::unique_ptr<llm::Tokenizer> loaded_tok = llm::Tokenizer::load_directory(opt.out);
     nn::Transformer::Loaded loaded =
         nn::Transformer::load(ctx, model_path, nn::LoadMode::Inference);

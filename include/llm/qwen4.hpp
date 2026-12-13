@@ -87,6 +87,8 @@ class Model {
   const Config& config() const;
   int vocab_size() const;
   int max_seq_len() const;
+  bool is_split() const;
+  std::string placement_summary() const;
 
   struct State;
   struct StateDeleter {

@@ -1,5 +1,6 @@
 #include "llm/chat_template.hpp"
 #include "llm/generate.hpp"
+#include "llm/placement.hpp"
 #include "llm/qwen3_tts.hpp"
 #include "llm/qwen4.hpp"
 #include "llm/speech.hpp"
@@ -138,7 +139,9 @@ void usage() {
       "  --reasoning-effort xhigh|high|low|off\n"
       "  --rate N\n"
       "  --from HOST PORT\n"
-      "  --to HOST PORT\n",
+      "  --to HOST PORT\n"
+      "  --cuda-layers auto|N\n"
+      "  --gpu-memory-mb N\n",
       stderr);
 }
 
@@ -502,6 +505,7 @@ struct ModelOpt {
   bool saw_top_k = false;
   bool saw_top_p = false;
   bool saw_repeat_penalty = false;
+  llm::PlacementConfig placement;
 };
 
 void check_sample(const ModelOpt& opt) {
@@ -567,6 +571,8 @@ ModelOpt parse_model(int argc, char** argv, bool speech, int default_tokens) {
       opt.task = need(i, argc, argv);
       opt.saw_task = true;
     } else if (flag == "--from" || flag == "--to") take_io(i, argc, argv, flag, opt.from, opt.to);
+    else if (flag == "--cuda-layers") opt.placement.cuda_layers = llm::parse_cuda_layers_arg(need(i, argc, argv));
+    else if (flag == "--gpu-memory-mb") opt.placement.gpu_memory_limit_mb = llm::parse_gpu_memory_mb_arg(need(i, argc, argv));
     else if (!speech && flag == "--plain") {
       if (opt.wrap != llm::ChatWrap::Dialogue && opt.wrap != llm::ChatWrap::Plain) throw std::runtime_error("template");
       opt.wrap = llm::ChatWrap::Plain;
@@ -655,6 +661,7 @@ int run_stt(int argc, char** argv) {
   const ModelOpt opt = parse_model(argc, argv, true, 128);
   if (opt.saw_speaker) throw std::runtime_error("speaker");
   nn::Context ctx;
+  llm::configure_context(ctx, opt.placement, /*for_training=*/false);
   std::unique_ptr<llm::whisper::Model> whisper;
   std::unique_ptr<nn::Transformer::Loaded> loaded;
   llm::whisper::Config whisper_cfg;
@@ -758,6 +765,7 @@ int run_text(int argc, char** argv) {
   const ModelOpt opt = parse_model(argc, argv, false, 128);
   const auto tok = llm::Tokenizer::load_directory(opt.model);
   nn::Context ctx;
+  llm::configure_context(ctx, opt.placement, /*for_training=*/false);
   std::unique_ptr<nn::Transformer::Loaded> loaded;
   std::unique_ptr<llm::Generator> generator;
   std::unique_ptr<llm::qwen4::Model> qwen4_model;
@@ -766,11 +774,17 @@ int run_text(int argc, char** argv) {
   int max_seq_len = 0;
   if (llm::qwen4::is_qwen4_directory(opt.model)) {
     qwen4_model = llm::qwen4::Model::load(ctx, opt.model);
+    if (qwen4_model->is_split() || opt.placement.has_explicit_override()) {
+      std::fprintf(stderr, "pipe: %s\n", qwen4_model->placement_summary().c_str());
+    }
     engine.qwen4 = qwen4_model.get();
     max_seq_len = qwen4_model->max_seq_len();
   } else {
     const std::filesystem::path path = model_file(opt.model);
     loaded = std::make_unique<nn::Transformer::Loaded>(nn::Transformer::load(ctx, path, nn::LoadMode::Inference));
+    if (llm::is_split(loaded->model) || opt.placement.has_explicit_override()) {
+      std::fprintf(stderr, "pipe: %s\n", llm::placement_summary(loaded->model).c_str());
+    }
     const nn::TransformerConfig& config = std::get<nn::TransformerConfig>(loaded->model.network().config());
     generator = std::make_unique<llm::Generator>(ctx, loaded->model, *tok);
     engine.dense = generator.get();
@@ -851,6 +865,7 @@ int run_tts(int argc, char** argv) {
   const ModelOpt opt = parse_model(argc, argv, true, 256);
   if (opt.saw_task) throw std::runtime_error("task");
   nn::Context ctx;
+  llm::configure_context(ctx, opt.placement, /*for_training=*/false);
   std::unique_ptr<llm::qwen3_tts::Model> qwen_tts;
   std::unique_ptr<nn::Transformer::Loaded> loaded;
   llm::qwen3_tts::Config qwen_cfg;

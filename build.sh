@@ -8,8 +8,8 @@
 #   ./build.sh agx      sibling ../nnAGX   (Apple AGX, Metal; macOS only)
 #   ./build.sh cpu      sibling ../nnCPU   (Multithreaded CPU-only)
 #   ./build.sh cuda_cpu [N] sibling ../nnCUDA_CPU
-#                        (CUDA nn that can place a suffix of layers on the CPU.
-#                        N is the architecture, as for cuda. The default keeps every layer on CUDA.)
+#                        (GPU-first, CPU-second CUDA/CPU splitter backend.
+#                        N is the architecture, as for cuda. Large models automatically spill to CPU.)
 # With no argument, NN_SOURCE is used when set. Otherwise OpenCL is chosen when
 # ../nnCL is present and nvcc is not, CPU is chosen when ../nnCPU is present and
 # nvcc is not, and CUDA is chosen otherwise.

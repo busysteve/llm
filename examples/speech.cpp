@@ -1,5 +1,6 @@
 #include "llm/data.hpp"
 #include "llm/presets.hpp"
+#include "llm/placement.hpp"
 #include "llm/qwen3_tts.hpp"
 #include "llm/speech.hpp"
 #include "llm/train.hpp"
@@ -61,7 +62,9 @@ void usage() {
       "  --seed N                RNG seed (default 1)\n"
       "  --from HOST PORT        listen on TCP and read UTF-8 text from one connection\n"
       "  --to HOST PORT          connect over TCP and write audio output\n"
-      "  --keep-open             keep TCP listener open and reconnect --to automatically\n",
+      "  --keep-open             keep TCP listener open and reconnect --to automatically\n"
+      "  --cuda-layers auto|N    GPU-first layer count on cuda_cpu (default auto)\n"
+      "  --gpu-memory-mb N       cap GPU memory budget in MiB on cuda_cpu\n",
       stderr);
 }
 
@@ -526,6 +529,7 @@ int main(int argc, char** argv) {
     std::optional<int> opt_top_k;
     std::optional<float> opt_top_p;
     std::optional<float> opt_repeat_penalty;
+    llm::PlacementConfig placement;
 
     for (int i = 1; i < argc; ++i) {
       const std::string flag = argv[i];
@@ -578,6 +582,10 @@ int main(int argc, char** argv) {
         to = tcp_stream::make_endpoint(host, port, "connect");
       } else if (flag == "--keep-open") {
         keep_open = true;
+      } else if (flag == "--cuda-layers") {
+        placement.cuda_layers = llm::parse_cuda_layers_arg(need(i, argc, argv));
+      } else if (flag == "--gpu-memory-mb") {
+        placement.gpu_memory_limit_mb = llm::parse_gpu_memory_mb_arg(need(i, argc, argv));
       } else if (!flag.empty() && flag[0] == '-') {
         throw std::runtime_error(flag);
       } else if (text_arg) {
@@ -597,6 +605,7 @@ int main(int argc, char** argv) {
     if (keep_open && (out_file || wav_stdout)) throw std::runtime_error("--keep-open");
 
     nn::Context ctx;
+    llm::configure_context(ctx, placement, /*for_training=*/false);
     std::unique_ptr<llm::qwen3_tts::Model> qwen_tts;
     std::unique_ptr<nn::Transformer::Loaded> codec_loaded;
     llm::qwen3_tts::Config qwen_cfg;

@@ -1,3 +1,4 @@
+#include "llm/placement.hpp"
 #include "llm/speech.hpp"
 #include "llm/whisper.hpp"
 #include "tcp_stream.hpp"
@@ -55,7 +56,9 @@ void usage() {
       "  --max-new-tokens N        0 uses the remaining decoder positions\n"
       "  --from HOST PORT          listen on TCP and read audio from one connection\n"
       "  --to HOST PORT            connect over TCP and write transcript lines\n"
-      "  --keep-open               keep TCP listener open and reconnect --to automatically\n",
+      "  --keep-open               keep TCP listener open and reconnect --to automatically\n"
+      "  --cuda-layers auto|N      GPU-first layer count on cuda_cpu (default auto)\n"
+      "  --gpu-memory-mb N         cap GPU memory budget in MiB on cuda_cpu\n",
       stderr);
 }
 
@@ -285,6 +288,7 @@ int main(int argc, char** argv) {
     bool saw_channels = false;
     int rate = llm::whisper::kSampleRate;
     int channels = 1;
+    llm::PlacementConfig placement;
     for (int i = 1; i < argc; ++i) {
       const std::string flag = argv[i];
       if (flag == "--model") {
@@ -328,6 +332,10 @@ int main(int argc, char** argv) {
         to = tcp_stream::make_endpoint(host, port, "connect");
       } else if (flag == "--keep-open") {
         keep_open = true;
+      } else if (flag == "--cuda-layers") {
+        placement.cuda_layers = llm::parse_cuda_layers_arg(need(i, argc, argv));
+      } else if (flag == "--gpu-memory-mb") {
+        placement.gpu_memory_limit_mb = llm::parse_gpu_memory_mb_arg(need(i, argc, argv));
       } else if (flag == "-") {
         if (!input.empty()) throw std::runtime_error(flag);
         input = flag;
@@ -363,6 +371,7 @@ int main(int argc, char** argv) {
         file_owned = tcp_stream::OwnedFd(raw_fd);
       }
       nn::Context ctx;
+      llm::configure_context(ctx, placement, /*for_training=*/false);
       const std::unique_ptr<llm::whisper::Model> loaded = llm::whisper::Model::load(ctx, model);
       tcp_stream::OwnedFd listener;
       if (from) listener = tcp_stream::listen_tcp(from->host, from->port);
@@ -389,6 +398,7 @@ int main(int argc, char** argv) {
     }
 
     nn::Context ctx;
+    llm::configure_context(ctx, placement, /*for_training=*/false);
     const std::unique_ptr<llm::whisper::Model> loaded = llm::whisper::Model::load(ctx, model);
     tcp_stream::OwnedFd listener;
     if (from) listener = tcp_stream::listen_tcp(from->host, from->port);

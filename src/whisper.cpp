@@ -9,6 +9,9 @@
 #include "nn/layers/linear.hpp"
 #include "nn/layers/multi_head_attention.hpp"
 #include "nn/tensor.hpp"
+#ifdef LLM_NN_CUDA_CPU
+#include "nn/place.hpp"
+#endif
 
 #include <algorithm>
 #include <cerrno>
@@ -1287,6 +1290,9 @@ struct Model::Impl {
   }
 
   nn::Tensor encode(const std::vector<float>& samples) {
+#ifdef LLM_NN_CUDA_CPU
+    nn::ScopedPlace enc_guard(conv1_lin->place());
+#endif
     const Mel mel = log_mel(samples, n_mels);
     std::vector<float> mel_t(static_cast<size_t>(mel.frames) * static_cast<size_t>(n_mels));
     for (int t = 0; t < mel.frames; ++t) {
@@ -1328,29 +1334,42 @@ struct Model::Impl {
       for (float& value : hidden) value *= factor;
     }
     for (int c = 0; c < width; ++c) hidden[static_cast<size_t>(c)] += dec_pos[static_cast<size_t>(pos) * width + c];
-    nn::Tensor x = upload(*ctx, {1, 1, width}, hidden);
+    std::vector<float> cur = std::move(hidden);
     for (size_t layer_i = 0; layer_i < static_cast<size_t>(dec_layers); ++layer_i) {
       DecLayer& layer = dec_layer_at(layer_i);
-      std::vector<float> residual = x.to_host();
-      add_into(residual, layer.self_attn.forward_cached(layer.self_ln.forward(x), caches[layer_i]));
-      x = upload(*ctx, {1, 1, width}, residual);
+#ifdef LLM_NN_CUDA_CPU
+      nn::ScopedPlace layer_guard(layer.self_ln.place());
+#endif
+      nn::Tensor x = upload(*ctx, {1, 1, width}, cur);
+      add_into(cur, layer.self_attn.forward_cached(layer.self_ln.forward(x), caches[layer_i]));
+      x = upload(*ctx, {1, 1, width}, cur);
 
-      residual = x.to_host();
       const std::vector<float> query = layer.cq.forward(layer.cross_ln.forward(x)).to_host();
       if (query.size() != static_cast<size_t>(width)) fail("tensor");
       std::vector<float> mixed(static_cast<size_t>(width));
       attend(query.data(), cross_k[layer_i].data(), cross_v[layer_i].data(), dec_heads, dec_dh, enc_time,
              mixed.data());
       nn::Tensor mixed_t = upload(*ctx, {1, 1, width}, mixed);
-      add_into(residual, layer.co.forward(mixed_t));
-      x = upload(*ctx, {1, 1, width}, residual);
+      add_into(cur, layer.co.forward(mixed_t));
+      x = upload(*ctx, {1, 1, width}, cur);
 
-      residual = x.to_host();
-      add_into(residual, layer.fc2.forward(layer.gelu.forward(layer.fc1.forward(layer.mlp_ln.forward(x)))));
-      x = upload(*ctx, {1, 1, width}, residual);
+      add_into(cur, layer.fc2.forward(layer.gelu.forward(layer.fc1.forward(layer.mlp_ln.forward(x)))));
     }
     if (!want_logits) return {};
-    const std::vector<float> logits = proj->forward(dec_ln->forward(x)).to_host();
+    std::vector<float> normed;
+    {
+#ifdef LLM_NN_CUDA_CPU
+      nn::ScopedPlace ln_guard(dec_ln->place());
+#endif
+      normed = dec_ln->forward(upload(*ctx, {1, 1, width}, cur)).to_host();
+    }
+    std::vector<float> logits;
+    {
+#ifdef LLM_NN_CUDA_CPU
+      nn::ScopedPlace proj_guard(proj->place());
+#endif
+      logits = proj->forward(upload(*ctx, {1, 1, width}, normed)).to_host();
+    }
     if (logits.size() != static_cast<size_t>(vocab)) fail("logits");
     for (float value : logits) {
       if (!std::isfinite(value)) fail("logits");
@@ -1376,12 +1395,25 @@ struct Model::Impl {
   std::string transcribe_chunk(const std::vector<float>& samples, const Config& cfg) {
     const nn::Tensor memory = encode(samples);
     const int enc_time = memory.shape()[1];
+#ifdef LLM_NN_CUDA_CPU
+    std::optional<nn::Tensor> memory_alt;
+#endif
     cross_k.resize(static_cast<size_t>(dec_layers));
     cross_v.resize(static_cast<size_t>(dec_layers));
     for (size_t i = 0; i < static_cast<size_t>(dec_layers); ++i) {
       DecLayer& layer = dec_layer_at(i);
-      cross_k[i] = layer.ck.forward(memory).to_host();
-      cross_v[i] = layer.cv.forward(memory).to_host();
+      const nn::Tensor* mem_for_layer = &memory;
+#ifdef LLM_NN_CUDA_CPU
+      if (memory.place() != layer.ck.place()) {
+        if (!memory_alt || memory_alt->place() != layer.ck.place()) {
+          memory_alt.emplace(*ctx, memory.shape(), memory.dtype(), layer.ck.place());
+          memory_alt->copy_from(memory);
+        }
+        mem_for_layer = &*memory_alt;
+      }
+#endif
+      cross_k[i] = layer.ck.forward(*mem_for_layer).to_host();
+      cross_v[i] = layer.cv.forward(*mem_for_layer).to_host();
       if (cross_k[i].size() != static_cast<size_t>(enc_time) * static_cast<size_t>(width) ||
           cross_v[i].size() != cross_k[i].size()) {
         fail("tensor");
@@ -1390,10 +1422,13 @@ struct Model::Impl {
     // Cache holds tensors, so it has no default constructor. reset_cache replaces the placeholders.
     std::vector<nn::MultiHeadAttention::Cache> caches;
     caches.reserve(static_cast<size_t>(dec_layers));
-    DecLayer& ref_dec = !decoder.empty() ? *decoder[0] : *dec_scratch;
     for (int i = 0; i < dec_layers; ++i) {
+      DecLayer& layer = !decoder.empty() ? *decoder[static_cast<size_t>(i)] : *dec_scratch;
+#ifdef LLM_NN_CUDA_CPU
+      nn::ScopedPlace cache_guard(layer.self_attn.place());
+#endif
       nn::MultiHeadAttention::Cache cache{nn::Tensor(*ctx, {1, 1, 1, 1}), nn::Tensor(*ctx, {1, 1, 1, 1}), 0};
-      ref_dec.self_attn.reset_cache(cache, 1, max_target);
+      layer.self_attn.reset_cache(cache, 1, max_target);
       caches.push_back(std::move(cache));
     }
 
@@ -1620,6 +1655,95 @@ std::unique_ptr<Model> Model::load(nn::Context& ctx, const std::filesystem::path
   impl->ban = std::move(ban);
   impl->begin_ban = std::move(begin_ban);
 
+#ifdef LLM_NN_CUDA_CPU
+  const uint64_t enc_scratch_bytes =
+      (4ull * static_cast<uint64_t>(width) * static_cast<uint64_t>(width) +
+       2ull * static_cast<uint64_t>(width) * static_cast<uint64_t>(enc_ff)) * 4ull;
+  const bool enc_on_cuda = ctx.cuda_layers_override() != 0 &&
+                           (!ctx.auto_split() || ctx.available_cuda_bytes() >= enc_scratch_bytes);
+  {
+    nn::ScopedPlace enc_place_guard(enc_on_cuda ? nn::Place::Cuda : nn::Place::Cpu);
+    impl->conv1_lin = std::make_unique<nn::Linear>(ctx, 3 * n_mels, width, true, rng);
+    store_param_nosync(
+        *impl->conv1_lin, "weight",
+        permute_conv_weight(take_tensor(weights, "encoder.conv1.weight", {width, n_mels, 3}), width, n_mels, 3));
+    store_param_nosync(*impl->conv1_lin, "bias", take_tensor(weights, "encoder.conv1.bias", {width}));
+    impl->conv1_lin->set_training(false);
+
+    impl->conv2_lin = std::make_unique<nn::Linear>(ctx, 3 * width, width, true, rng);
+    store_param_nosync(
+        *impl->conv2_lin, "weight",
+        permute_conv_weight(take_tensor(weights, "encoder.conv2.weight", {width, width, 3}), width, width, 3));
+    store_param_nosync(*impl->conv2_lin, "bias", take_tensor(weights, "encoder.conv2.bias", {width}));
+    impl->conv2_lin->set_training(false);
+    ctx.synchronize();
+
+    impl->conv_gelu = std::make_unique<nn::GELU>(ctx);
+    impl->conv_gelu->set_training(false);
+
+    impl->enc_pos = take_tensor(weights, "encoder.embed_positions.weight", {max_source, width});
+    impl->dec_pos = take_tensor(weights, "decoder.embed_positions.weight", {max_target, width});
+    impl->tok_emb = take_tensor(weights, "decoder.embed_tokens.weight", {vocab, width});
+
+    impl->enc_weights.reserve(static_cast<size_t>(enc_layers));
+    for (int layer = 0; layer < enc_layers; ++layer) {
+      const std::string prefix = "encoder.layers." + std::to_string(layer);
+      impl->enc_weights.push_back(read_enc_weights(weights, prefix, width, enc_ff));
+    }
+    impl->enc_scratch = std::make_unique<EncLayer>(ctx, width, enc_heads, enc_ff, eps, rng);
+
+    impl->enc_ln = std::make_unique<nn::LayerNorm>(ctx, width, eps);
+    load_norm(*impl->enc_ln, weights, "encoder.layer_norm", width, ctx);
+    impl->enc_ln->set_training(false);
+  }
+
+  const uint64_t dec_layer_params =
+      8ull * static_cast<uint64_t>(width) * static_cast<uint64_t>(width) +
+      2ull * static_cast<uint64_t>(width) * static_cast<uint64_t>(dec_ff);
+  const uint64_t dec_layer_bytes = dec_layer_params * 4ull;
+  const uint64_t proj_bytes = static_cast<uint64_t>(vocab) * static_cast<uint64_t>(width) * 4ull;
+  int n_cuda_dec = dec_layers;
+  if (ctx.cuda_layers_override() >= 0) {
+    n_cuda_dec = std::min(ctx.cuda_layers_override(), dec_layers);
+  } else if (ctx.auto_split()) {
+    const uint64_t budget = ctx.available_cuda_bytes();
+    n_cuda_dec = static_cast<int>(std::min<uint64_t>(
+        static_cast<uint64_t>(dec_layers),
+        dec_layer_bytes > 0 ? budget / dec_layer_bytes : static_cast<uint64_t>(dec_layers)));
+  }
+  impl->decoder.reserve(static_cast<size_t>(dec_layers));
+  for (int layer = 0; layer < dec_layers; ++layer) {
+    nn::ScopedPlace dec_place_guard(layer < n_cuda_dec ? nn::Place::Cuda : nn::Place::Cpu);
+    auto block = std::make_unique<DecLayer>(ctx, width, dec_heads, dec_ff, eps, rng);
+    const std::string prefix = "decoder.layers." + std::to_string(layer);
+    load_mha(block->self_attn, weights, prefix + ".self_attn", width, ctx);
+    load_norm(block->self_ln, weights, prefix + ".self_attn_layer_norm", width, ctx);
+    load_linear(block->cq, weights, prefix + ".encoder_attn.q_proj", width, width, true, false, ctx);
+    load_linear(block->ck, weights, prefix + ".encoder_attn.k_proj", width, width, true, true, ctx);
+    load_linear(block->cv, weights, prefix + ".encoder_attn.v_proj", width, width, true, false, ctx);
+    load_linear(block->co, weights, prefix + ".encoder_attn.out_proj", width, width, true, false, ctx);
+    load_norm(block->cross_ln, weights, prefix + ".encoder_attn_layer_norm", width, ctx);
+    load_linear(block->fc1, weights, prefix + ".fc1", dec_ff, width, true, false, ctx);
+    load_linear(block->fc2, weights, prefix + ".fc2", width, dec_ff, true, false, ctx);
+    load_norm(block->mlp_ln, weights, prefix + ".final_layer_norm", width, ctx);
+    impl->decoder.push_back(std::move(block));
+  }
+  {
+    const bool tail_cuda = n_cuda_dec == dec_layers && ctx.cuda_layers_override() != 0 &&
+                           (!ctx.auto_split() || ctx.available_cuda_bytes() >= proj_bytes);
+    nn::ScopedPlace tail_guard(tail_cuda ? nn::Place::Cuda : nn::Place::Cpu);
+    impl->dec_ln = std::make_unique<nn::LayerNorm>(ctx, width, eps);
+    load_norm(*impl->dec_ln, weights, "decoder.layer_norm", width, ctx);
+    impl->dec_ln->set_training(false);
+    impl->proj = std::make_unique<nn::Linear>(ctx, width, vocab, false, rng);
+    if (has_tensor(weights, "proj_out.weight")) {
+      store_param(*impl->proj, "weight", take_tensor(weights, "proj_out.weight", {vocab, width}), ctx);
+    } else {
+      store_param(*impl->proj, "weight", impl->tok_emb, ctx);
+    }
+    impl->proj->set_training(false);
+  }
+#else
   impl->conv1_lin = std::make_unique<nn::Linear>(ctx, 3 * n_mels, width, true, rng);
   store_param_nosync(
       *impl->conv1_lin, "weight",
@@ -1693,6 +1817,7 @@ std::unique_ptr<Model> Model::load(nn::Context& ctx, const std::filesystem::path
     store_param(*impl->proj, "weight", impl->tok_emb, ctx);
   }
   impl->proj->set_training(false);
+#endif
   return std::unique_ptr<Model>(new Model(std::move(impl)));
 }
 

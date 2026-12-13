@@ -12,6 +12,9 @@
 #include "nn/layers/rms_norm.hpp"
 #include "nn/layers/swiglu.hpp"
 #include "nn/tensor.hpp"
+#ifdef LLM_NN_CUDA_CPU
+#include "nn/place.hpp"
+#endif
 
 #include <algorithm>
 #include <cctype>
@@ -522,6 +525,9 @@ struct Qwen3Block {
   }
 
   void step_one(std::vector<float>& hidden, nn::MultiHeadAttention::Cache& cache, nn::Context& ctx) {
+#ifdef LLM_NN_CUDA_CPU
+    nn::ScopedPlace place_guard(ln1.place());
+#endif
     const int d = static_cast<int>(hidden.size());
     nn::Tensor x = upload(ctx, {1, 1, d}, hidden);
     add_tensor_into(hidden, attn.forward_cached(ln1.forward(x), cache));
@@ -1234,10 +1240,14 @@ struct Model::Impl {
     // Allocate Talker KV caches.
     std::vector<nn::MultiHeadAttention::Cache> t_caches;
     t_caches.reserve(static_cast<size_t>(t_layers));
-    Qwen3Block& ref_talker = !talker_resident.empty() ? *talker_resident[0] : *talker_scratch;
+    const int n_res_init = static_cast<int>(talker_resident.size());
     for (int l = 0; l < t_layers; ++l) {
+      Qwen3Block& blk_for_cache = l < n_res_init ? *talker_resident[static_cast<size_t>(l)] : *talker_scratch;
+#ifdef LLM_NN_CUDA_CPU
+      nn::ScopedPlace place_guard(blk_for_cache.attn.place());
+#endif
       nn::MultiHeadAttention::Cache cache{nn::Tensor(*ctx, {1, 1, 1, 1}), nn::Tensor(*ctx, {1, 1, 1, 1}), 0};
-      ref_talker.attn.reset_cache(cache, 1, max_seq);
+      blk_for_cache.attn.reset_cache(cache, 1, max_seq);
       t_caches.push_back(std::move(cache));
     }
 
@@ -1245,8 +1255,11 @@ struct Model::Impl {
     std::vector<nn::MultiHeadAttention::Cache> cp_caches;
     cp_caches.reserve(static_cast<size_t>(cp_layers));
     for (int l = 0; l < cp_layers; ++l) {
+#ifdef LLM_NN_CUDA_CPU
+      nn::ScopedPlace place_guard(cp_blocks[static_cast<size_t>(l)]->attn.place());
+#endif
       nn::MultiHeadAttention::Cache cache{nn::Tensor(*ctx, {1, 1, 1, 1}), nn::Tensor(*ctx, {1, 1, 1, 1}), 0};
-      cp_blocks[0]->attn.reset_cache(cache, 1, num_groups + 2);
+      cp_blocks[static_cast<size_t>(l)]->attn.reset_cache(cache, 1, num_groups + 2);
       cp_caches.push_back(std::move(cache));
     }
 
@@ -1291,7 +1304,13 @@ struct Model::Impl {
     frames.reserve(256);
 
     for (int step = 0; step < cfg.max_new_tokens; ++step) {
-      std::vector<float> logits = codec_head->forward(upload(*ctx, {1, 1, t_hidden}, last_hidden)).to_host();
+      std::vector<float> logits;
+      {
+#ifdef LLM_NN_CUDA_CPU
+        nn::ScopedPlace place_guard(codec_head->place());
+#endif
+        logits = codec_head->forward(upload(*ctx, {1, 1, t_hidden}, last_hidden)).to_host();
+      }
       const auto& banned = (step < 2) ? suppress_with_eos : suppress;
       const int32_t code0 =
           sample_token(std::move(logits), talker_gen, rng, seen_code0.data(), seen_code0.size(), banned);
@@ -1540,6 +1559,46 @@ std::unique_ptr<Model> Model::load(nn::Context& ctx, const std::filesystem::path
       static_cast<uint64_t>(t_q_dim) * impl->t_hidden * 2ull +
       static_cast<uint64_t>(t_kv_dim) * impl->t_hidden * 2ull +
       static_cast<uint64_t>(impl->t_ff) * impl->t_hidden * 3ull;
+#ifdef LLM_NN_CUDA_CPU
+  const uint64_t block_vram = block_params * 4ull;  // weights only (grads are lazy-zero)
+  const uint64_t head_vram = static_cast<uint64_t>(impl->t_vocab) * impl->t_hidden * 4ull;
+  const uint64_t arena_vram =
+      ctx.activation_dtype() == nn::DType::BFloat16
+          ? static_cast<uint64_t>(std::max<int64_t>(
+                static_cast<int64_t>(impl->t_ff) * 2ll * impl->t_hidden,
+                static_cast<int64_t>(impl->t_vocab) * impl->t_hidden)) * 2ull
+          : 0ull;
+  int n_cuda_talker = impl->t_layers;
+  if (ctx.cuda_layers_override() >= 0) {
+    n_cuda_talker = std::min(ctx.cuda_layers_override(), impl->t_layers);
+  } else if (ctx.auto_split()) {
+    const uint64_t budget = ctx.available_cuda_bytes();
+    const uint64_t usable = budget > arena_vram ? (budget - arena_vram) : 0ull;
+    n_cuda_talker = static_cast<int>(std::min<uint64_t>(
+        static_cast<uint64_t>(impl->t_layers), block_vram > 0 ? usable / block_vram : static_cast<uint64_t>(impl->t_layers)));
+  }
+  impl->talker_resident.reserve(static_cast<size_t>(impl->t_layers));
+  for (int l = 0; l < impl->t_layers; ++l) {
+    nn::ScopedPlace place_guard(l < n_cuda_talker ? nn::Place::Cuda : nn::Place::Cpu);
+    auto blk = std::make_unique<Qwen3Block>(ctx, impl->t_hidden, impl->t_heads, impl->t_kv, impl->t_hd, impl->t_ff,
+                                            impl->t_eps, impl->t_theta, rng);
+    Qwen3BlockWeights bw;
+    bw.load(tensors, "talker.layers." + std::to_string(l) + ".", impl->t_hidden, t_q_dim, t_kv_dim, impl->t_hd,
+            impl->t_ff);
+    blk->load_from(bw, ctx);
+    impl->talker_resident.push_back(std::move(blk));
+  }
+  impl->talker_norm_w = read_f32_tensor(tensors, "talker.norm.weight", {impl->t_hidden});
+  {
+    const bool head_cuda = ctx.cuda_layers_override() != 0 &&
+                           (!ctx.auto_split() || ctx.available_cuda_bytes() >= head_vram + arena_vram);
+    nn::ScopedPlace place_guard(head_cuda ? nn::Place::Cuda : nn::Place::Cpu);
+    impl->codec_head = std::make_unique<nn::Linear>(ctx, impl->t_hidden, impl->t_vocab, false, rng);
+    store_param(*impl->codec_head, "weight",
+                read_f32_tensor(tensors, "talker.codec_head.weight", {impl->t_vocab, impl->t_hidden}), ctx);
+    impl->codec_head->set_training(false);
+  }
+#else
   const uint64_t block_vram = block_params * 8ull;  // weight + grad_weight
   const int n_res = static_cast<int>(std::min<uint64_t>(
       static_cast<uint64_t>(impl->t_layers),
@@ -1570,6 +1629,7 @@ std::unique_ptr<Model> Model::load(nn::Context& ctx, const std::filesystem::path
   store_param(*impl->codec_head, "weight",
               read_f32_tensor(tensors, "talker.codec_head.weight", {impl->t_vocab, impl->t_hidden}), ctx);
   impl->codec_head->set_training(false);
+#endif
 
   // Load CodePredictor weights (all resident on device).
   if (impl->has_mtp_proj) {
@@ -1588,7 +1648,18 @@ std::unique_ptr<Model> Model::load(nn::Context& ctx, const std::filesystem::path
   const int cp_q_dim = impl->cp_heads * impl->cp_hd;
   const int cp_kv_dim = impl->cp_kv * impl->cp_hd;
   impl->cp_blocks.reserve(static_cast<size_t>(impl->cp_layers));
+#ifdef LLM_NN_CUDA_CPU
+  const uint64_t cp_block_vram =
+      (static_cast<uint64_t>(cp_q_dim) * impl->cp_hidden * 2ull +
+       static_cast<uint64_t>(cp_kv_dim) * impl->cp_hidden * 2ull +
+       static_cast<uint64_t>(impl->cp_ff) * impl->cp_hidden * 3ull) * 4ull;
+#endif
   for (int l = 0; l < impl->cp_layers; ++l) {
+#ifdef LLM_NN_CUDA_CPU
+    const bool cp_cuda = ctx.cuda_layers_override() != 0 &&
+                         (!ctx.auto_split() || ctx.available_cuda_bytes() >= cp_block_vram);
+    nn::ScopedPlace place_guard(cp_cuda ? nn::Place::Cuda : nn::Place::Cpu);
+#endif
     auto blk = std::make_unique<Qwen3Block>(ctx, impl->cp_hidden, impl->cp_heads, impl->cp_kv, impl->cp_hd, impl->cp_ff,
                                             impl->cp_eps, impl->cp_theta, rng);
     Qwen3BlockWeights bw;

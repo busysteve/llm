@@ -1,6 +1,7 @@
 #include "llm/bpe.hpp"
 #include "llm/data.hpp"
 #include "llm/generate.hpp"
+#include "llm/placement.hpp"
 #include "llm/presets.hpp"
 #include "llm/train.hpp"
 
@@ -1148,6 +1149,111 @@ void check_resume(nn::Context& ctx) {
   std::filesystem::remove_all(dir);
 }
 
+void check_cuda_cpu_split() {
+  CHECK(llm::parse_cuda_layers_arg("auto") == -1);
+  CHECK(llm::parse_cuda_layers_arg("AUTO") == -1);
+  CHECK(llm::parse_cuda_layers_arg("0") == 0);
+  CHECK(llm::parse_cuda_layers_arg("12") == 12);
+  CHECK(llm::parse_gpu_memory_mb_arg("2048") == 2048u);
+
+#ifdef LLM_NN_CUDA_CPU
+  CHECK(llm::has_cuda_cpu_split());
+  const std::string corpus =
+      "the harbor bell rings at noon and the boats return to the quay. "
+      "the harbor bell rings at dusk and the lanterns glow along the pier. ";
+  auto tok = llm::BpeTokenizer::train(std::vector<std::string>{corpus}, 300);
+  const nn::TransformerConfig cfg = tiny_config(tok->vocab_size());
+
+  llm::GenerateConfig gen;
+  gen.max_new_tokens = 8;
+  gen.temperature = 0.f;
+  gen.top_k = 0;
+  gen.top_p = 1.f;
+  gen.eos_id = tok->eos_id();
+
+  std::string ref_text;
+  {
+    nn::Context ctx;
+    ctx.set_activation_dtype(nn::DType::Float32);
+    nn::Transformer model(ctx, cfg, 7);
+    CHECK(!llm::is_split(model));
+    llm::Generator g(ctx, model, *tok);
+    std::mt19937 rng(1);
+    ref_text = g.generate("the harbor", gen, rng);
+  }
+
+  for (int layers : {0, 1, 2}) {
+    nn::Context ctx;
+    ctx.set_activation_dtype(nn::DType::Float32);
+    llm::PlacementConfig pcfg;
+    pcfg.cuda_layers = layers;
+    llm::configure_context(ctx, pcfg, /*for_training=*/false);
+    nn::Transformer model(ctx, cfg, 7);
+    CHECK(model.cuda_layers() == layers);
+    CHECK(llm::is_split(model));
+    CHECK(!llm::placement_summary(model).empty());
+    llm::Generator g(ctx, model, *tok);
+    std::mt19937 rng(1);
+    const std::string got = g.generate("the harbor", gen, rng);
+    CHECK(got == ref_text);
+  }
+
+  // Split training + AdamW + save + reload under tight GPU memory limit.
+  const std::filesystem::path dir =
+      std::filesystem::temp_directory_path() / "llm_cuda_cpu_split_test";
+  std::filesystem::remove_all(dir);
+  std::filesystem::create_directories(dir);
+  const std::filesystem::path bin = dir / "tokens.bin";
+  const std::filesystem::path meta = dir / "tokens.meta";
+  const std::filesystem::path ckpt = dir / "model.bin";
+  std::vector<int32_t> ids;
+  for (int rep = 0; rep < 8; ++rep) {
+    const std::vector<int32_t> one = tok->encode(corpus);
+    ids.insert(ids.end(), one.begin(), one.end());
+    ids.push_back(tok->eos_id());
+  }
+  llm::write_token_file(bin, meta, ids, tok->vocab_size());
+  llm::TextDataset data(bin, meta, tok->eos_id());
+
+  nn::Context train_ctx;
+  train_ctx.set_activation_dtype(nn::DType::Float32);
+  llm::PlacementConfig train_pcfg;
+  train_pcfg.cuda_layers = 1;
+  llm::configure_context(train_ctx, train_pcfg, /*for_training=*/true);
+  nn::Transformer train_model(train_ctx, cfg, 3);
+  CHECK(train_model.cuda_layers() == 1);
+  nn::AdamW opt(llm::adamw_groups(train_model, 0.1f), 1e-2f, 0.9f, 0.95f, 1e-8f);
+  llm::TrainConfig tcfg;
+  tcfg.learning_rate = 1e-2f;
+  tcfg.min_lr = 1e-3f;
+  tcfg.batch_size = 2;
+  tcfg.seq_len = 8;
+  tcfg.max_steps = 3;
+  tcfg.log_every = 0;
+  tcfg.checkpoint_path = ckpt;
+  llm::Trainer trainer(train_ctx, train_model, opt, tcfg);
+  std::mt19937 rng(5);
+  CHECK(trainer.fit(data, nullptr, rng) == 3);
+  train_model.save(ckpt, &opt);
+
+  nn::Context load_ctx;
+  load_ctx.set_activation_dtype(nn::DType::Float32);
+  llm::PlacementConfig load_pcfg;
+  load_pcfg.cuda_layers = 2;
+  llm::configure_context(load_ctx, load_pcfg, /*for_training=*/false);
+  nn::Transformer::Loaded loaded = nn::Transformer::load(load_ctx, ckpt, nn::LoadMode::Inference);
+  CHECK(loaded.model.cuda_layers() == 2);
+  llm::Generator gen_split(load_ctx, loaded.model, *tok);
+  std::mt19937 grng(1);
+  const std::string reply = gen_split.generate("the harbor", gen, grng);
+  CHECK(!reply.empty());
+
+  std::filesystem::remove_all(dir);
+#else
+  CHECK(!llm::has_cuda_cpu_split());
+#endif
+}
+
 }  // namespace
 
 void run_train_tests() {
@@ -1162,4 +1268,5 @@ void run_train_tests() {
     check_masked(ctx);
   }
   check_presets();
+  check_cuda_cpu_split();
 }
