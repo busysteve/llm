@@ -58,6 +58,7 @@ Or launch a single example directly in WebUI mode:
 | `--template NAME` | auto (`qwen4` for Qwen4, else `dialogue`) | `dialogue`, `plain`, `chatml`, `qwen`, `qwen2.5`, `qwen3`, or `qwen4` |
 | `--thinking on\|off` | `on` | Default Qwen3/Qwen4 thinking mode |
 | `--reasoning-effort LEVEL` | | Default Qwen4 reasoning effort: `xhigh`, `high`, `low`, or `off` |
+| `--activation-dtype DTYPE` | backend default | Activation and KV-cache dtype: `f32`, `bf16`, `fp8-e4m3`, or `fp8-e5m2` |
 
 ## HTTP API
 

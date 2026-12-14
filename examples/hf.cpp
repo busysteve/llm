@@ -118,6 +118,62 @@ float bf16_to_f32(uint16_t bits) {
   return value;
 }
 
+float fp8_e4m3_to_f32(uint8_t bits) {
+  const uint32_t sign = static_cast<uint32_t>(bits & 0x80u) << 24;
+  const uint32_t exp = (bits >> 3) & 0x0fu;
+  const uint32_t mant = bits & 0x07u;
+  uint32_t out = 0;
+  if (exp == 0u) {
+    if (mant == 0u) {
+      out = sign;
+    } else {
+      uint32_t m = mant;
+      int e = 127 - 6;
+      while ((m & 0x08u) == 0u) {
+        m <<= 1;
+        --e;
+      }
+      out = sign | (static_cast<uint32_t>(e) << 23) | ((m & 0x07u) << 20);
+    }
+  } else if (exp == 15u && mant == 7u) {
+    out = sign | 0x7fc00000u;
+  } else {
+    out = sign | ((exp + (127u - 7u)) << 23) | (mant << 20);
+  }
+  float value = 0.f;
+  std::memcpy(&value, &out, sizeof(value));
+  return value;
+}
+
+float fp8_e5m2_to_f32(uint8_t bits) {
+  const uint32_t sign = static_cast<uint32_t>(bits & 0x80u) << 24;
+  const uint32_t exp = (bits >> 2) & 0x1fu;
+  const uint32_t mant = bits & 0x03u;
+  uint32_t out = 0;
+  if (exp == 0u) {
+    if (mant == 0u) {
+      out = sign;
+    } else {
+      uint32_t m = mant;
+      int e = 127 - 14;
+      while ((m & 0x04u) == 0u) {
+        m <<= 1;
+        --e;
+      }
+      out = sign | (static_cast<uint32_t>(e) << 23) | ((m & 0x03u) << 21);
+    }
+  } else if (exp == 31u) {
+    out = sign | 0x7f800000u | (mant != 0u ? (0x00400000u | (mant << 21)) : 0u);
+  } else {
+    out = sign | ((exp + (127u - 15u)) << 23) | (mant << 21);
+  }
+  float value = 0.f;
+  std::memcpy(&value, &out, sizeof(value));
+  return value;
+}
+
+bool is_fp8_dtype_str(const std::string& dt) { return dt == "F8_E4M3" || dt == "F8_E5M2"; }
+
 struct StTensor {
   std::string dtype;
   std::vector<int64_t> shape;
@@ -195,7 +251,7 @@ class Bundle {
     const auto it = tensors_.find(name);
     if (it == tensors_.end() || it->second.used || it->second.tensor.shape != want) throw std::runtime_error("tensor");
     it->second.used = true;
-    return read_tensor(it->second.tensor);
+    return read_tensor_dequant(name, it->second.tensor);
   }
 
   bool contains(const std::string& name) const { return tensors_.find(name) != tensors_.end(); }
@@ -209,7 +265,7 @@ class Bundle {
     if (it == tensors_.end()) it = tensors_.find("model." + name);
     if (it == tensors_.end() || it->second.used || it->second.tensor.shape != want) throw std::runtime_error("tensor");
     it->second.used = true;
-    std::vector<float> out = read_tensor(it->second.tensor);
+    std::vector<float> out = read_tensor_dequant(it->first, it->second.tensor);
     for (float value : out) {
       if (!std::isfinite(value)) throw std::runtime_error("tensor");
     }
@@ -297,6 +353,7 @@ class Bundle {
       const Json& dtype = need_key(entry.second, "dtype");
       if (dtype.kind != Json::Kind::String) throw std::runtime_error("json");
       const bool ok_dtype = dtype.s == "F32" || dtype.s == "F16" || dtype.s == "BF16" ||
+                            dtype.s == "F8_E4M3" || dtype.s == "F8_E5M2" ||
                             (allow_qwen4_ && dtype.s == "I64");
       if (!ok_dtype) throw std::runtime_error("dtype");
       const Json& shape = need_key(entry.second, "shape");
@@ -324,7 +381,9 @@ class Bundle {
       tensor.begin = static_cast<uint64_t>(begin);
       tensor.end = static_cast<uint64_t>(end);
       const int64_t numel = shape_product(tensor.shape);
-      const uint64_t width = tensor.dtype == "I64" ? 8u : (tensor.dtype == "F32" ? 4u : 2u);
+      const uint64_t width = tensor.dtype == "I64"
+                                 ? 8u
+                                 : (tensor.dtype == "F32" ? 4u : (is_fp8_dtype_str(tensor.dtype) ? 1u : 2u));
       if (tensor.end - tensor.begin != static_cast<uint64_t>(numel) * width) throw std::runtime_error("tensor");
       if (!tensors_.emplace(entry.first, Stored{std::move(tensor), false}).second) throw std::runtime_error("tensor");
     }
@@ -348,12 +407,62 @@ class Bundle {
         std::memcpy(&bits, raw.data() + static_cast<size_t>(i) * 2, 2);
         out[static_cast<size_t>(i)] = f16_to_f32(bits);
       }
+    } else if (tensor.dtype == "F8_E4M3") {
+      for (int64_t i = 0; i < numel; ++i) out[static_cast<size_t>(i)] = fp8_e4m3_to_f32(raw[static_cast<size_t>(i)]);
+    } else if (tensor.dtype == "F8_E5M2") {
+      for (int64_t i = 0; i < numel; ++i) out[static_cast<size_t>(i)] = fp8_e5m2_to_f32(raw[static_cast<size_t>(i)]);
     } else {
       for (int64_t i = 0; i < numel; ++i) {
         uint16_t bits = 0;
         std::memcpy(&bits, raw.data() + static_cast<size_t>(i) * 2, 2);
         out[static_cast<size_t>(i)] = bf16_to_f32(bits);
       }
+    }
+    return out;
+  }
+
+  std::vector<float> read_tensor_dequant(const std::string& name, const StTensor& tensor) {
+    std::vector<float> out = read_tensor(tensor);
+    if (!is_fp8_dtype_str(tensor.dtype)) return out;
+    std::vector<std::string> cands = {name + "_scale_inv", name + "_scale"};
+    if (name.size() > 7 && name.compare(name.size() - 7, 7, ".weight") == 0) {
+      const std::string stem = name.substr(0, name.size() - 7);
+      cands.push_back(stem + ".weight_scale_inv");
+      cands.push_back(stem + ".weight_scale");
+    }
+    for (const std::string& cand : cands) {
+      auto sit = tensors_.find(cand);
+      if (sit == tensors_.end() || sit->second.used) continue;
+      sit->second.used = true;
+      const StTensor& sc = sit->second.tensor;
+      const std::vector<float> scale = read_tensor(sc);
+      if (scale.size() == 1) {
+        for (float& v : out) v *= scale[0];
+      } else if (tensor.shape.size() == 2) {
+        const int64_t R = tensor.shape[0];
+        const int64_t C = tensor.shape[1];
+        if ((sc.shape.size() == 1 && sc.shape[0] == R) ||
+            (sc.shape.size() == 2 && sc.shape[0] == R && sc.shape[1] == 1)) {
+          for (int64_t r = 0; r < R; ++r) {
+            const float s = scale[static_cast<size_t>(r)];
+            for (int64_t c = 0; c < C; ++c) out[static_cast<size_t>(r * C + c)] *= s;
+          }
+        } else if (sc.shape.size() == 2) {
+          const int64_t sr = sc.shape[0];
+          const int64_t sc_cols = sc.shape[1];
+          const int64_t br = (R + sr - 1) / sr;
+          const int64_t bc = (C + sc_cols - 1) / sc_cols;
+          for (int64_t r = 0; r < R; ++r) {
+            const float* srow = scale.data() + static_cast<size_t>((r / br) * sc_cols);
+            for (int64_t c = 0; c < C; ++c) out[static_cast<size_t>(r * C + c)] *= srow[c / bc];
+          }
+        } else {
+          throw std::runtime_error("tensor");
+        }
+      } else {
+        throw std::runtime_error("tensor");
+      }
+      break;
     }
     return out;
   }
@@ -1364,6 +1473,8 @@ uint32_t qwen4_dtype_code(const std::string& dt) {
   if (dt == "F16") return 1u;
   if (dt == "BF16") return 2u;
   if (dt == "I64") return 4u;
+  if (dt == "F8_E4M3") return 5u;
+  if (dt == "F8_E5M2") return 6u;
   throw std::runtime_error("dtype");
 }
 
@@ -1469,7 +1580,17 @@ void import_qwen4(const std::filesystem::path& model_dir, const std::filesystem:
   };
   std::vector<Slot> slots;
   auto add = [&](const std::string& dst, const std::string& src, const std::vector<int64_t>& shape) {
-    slots.push_back(Slot{dst, &bundle.take_raw(src, shape)});
+    const StTensor& main_t = bundle.take_raw(src, shape);
+    slots.push_back(Slot{dst, &main_t});
+    if (is_fp8_dtype_str(main_t.dtype)) {
+      const std::string suffixes[2] = {"_scale_inv", "_scale"};
+      for (const std::string& suf : suffixes) {
+        if (const StTensor* sc = bundle.try_take_raw(src + suf, {})) {
+          slots.push_back(Slot{dst + suf, sc});
+          break;
+        }
+      }
+    }
   };
   auto add_hc = [&](const std::string& dst_p, const std::string& src_p, bool use_combine) {
     const int hc_hidden = hc_count * hidden;
@@ -2579,6 +2700,41 @@ int self_test() {
                      {"lm_head.weight", "F32", {6, 8}, f32_bytes(std::vector<float>(48, 0.f))}});
   expect_reason(bad, "tensor");
 
+  // FP8 Qwen3 test: F8_E4M3 with 2D block weight_scale_inv + F8_E5M2 unscaled.
+  {
+    const std::filesystem::path fp8_in = root / "qwen3-fp8";
+    const std::filesystem::path fp8_out = root / "qwen3-fp8-out";
+    std::filesystem::create_directories(fp8_in);
+    write_text(fp8_in / "config.json",
+               "{\"model_type\":\"qwen3\",\"hidden_act\":\"silu\",\"hidden_size\":8,\"intermediate_size\":4,"
+               "\"num_hidden_layers\":1,\"num_attention_heads\":2,\"num_key_value_heads\":2,\"head_dim\":4,"
+               "\"vocab_size\":6,\"max_position_embeddings\":4,\"tie_word_embeddings\":true,"
+               "\"quantization_config\":{\"quant_method\":\"fp8\",\"fmt\":\"e4m3\",\"weight_block_size\":[2,4]}}");
+    write_text(fp8_in / "tokenizer.json", "{}");
+    // 0x38 = 1.0 in F8_E4M3; 0x3c = 1.0 in F8_E5M2; 0x40 = 2.0 in F8_E4M3.
+    std::vector<uint8_t> q_fp8(64, 0x38);  // [8, 8] all 1.0
+    std::vector<float> q_scale = {2.f, 3.f, 4.f, 5.f, 6.f, 7.f, 8.f, 9.f};  // [4, 2] blocks of [2, 4]
+    std::vector<uint8_t> v_fp8(64, 0x3c);  // [8, 8] all 1.0 in E5M2
+    write_safetensors(
+        fp8_in / "model.safetensors",
+        {{"model.embed_tokens.weight", "F32", {6, 8}, f32_bytes(std::vector<float>(48, 0.5f))},
+         {"model.layers.0.input_layernorm.weight", "F32", {8}, f32_bytes(std::vector<float>(8, 1.f))},
+         {"model.layers.0.self_attn.q_proj.weight", "F8_E4M3", {8, 8}, q_fp8},
+         {"model.layers.0.self_attn.q_proj.weight_scale_inv", "F32", {4, 2}, f32_bytes(q_scale)},
+         {"model.layers.0.self_attn.k_proj.weight", "F8_E4M3", {8, 8}, std::vector<uint8_t>(64, 0x40)},
+         {"model.layers.0.self_attn.v_proj.weight", "F8_E5M2", {8, 8}, v_fp8},
+         {"model.layers.0.self_attn.o_proj.weight", "F32", {8, 8}, f32_bytes(std::vector<float>(64, 0.f))},
+         {"model.layers.0.self_attn.q_norm.weight", "F32", {4}, f32_bytes(std::vector<float>(4, 1.f))},
+         {"model.layers.0.self_attn.k_norm.weight", "F32", {4}, f32_bytes(std::vector<float>(4, 1.f))},
+         {"model.layers.0.post_attention_layernorm.weight", "F32", {8}, f32_bytes(std::vector<float>(8, 1.f))},
+         {"model.layers.0.mlp.gate_proj.weight", "F32", {4, 8}, f32_bytes(std::vector<float>(32, 0.f))},
+         {"model.layers.0.mlp.up_proj.weight", "F32", {4, 8}, f32_bytes(std::vector<float>(32, 0.f))},
+         {"model.layers.0.mlp.down_proj.weight", "F32", {8, 4}, f32_bytes(std::vector<float>(32, 0.f))},
+         {"model.norm.weight", "F32", {8}, f32_bytes(std::vector<float>(8, 1.f))}});
+    import_snapshot(fp8_in, fp8_out, std::nullopt);
+    expect(std::filesystem::is_regular_file(fp8_out / "model.bin"), "self-test fp8 output");
+  }
+
   std::filesystem::remove_all(root);
   std::printf("self-test ok\n");
   return 0;
@@ -2593,7 +2749,7 @@ void usage() {
       "and writes model.bin. model_type qwen4_moe, qwen4_moe_text, qwen4_exp,\n"
       "qwen4, qwen3, qwen2, llama (with no rope_scaling and no sliding window),\n"
       "whisper, and qwen3_tts are accepted.\n"
-      "qwen4 writes a Q4M1 model.bin preserving BF16/F32/I64 tensors (hyper-\n"
+      "qwen4 writes a Q4M1 model.bin preserving BF16/F32/FP8/I64 tensors (hyper-\n"
       "connections, PLE n-gram tables, Gated DeltaNet, Qwen Sparse Attention,\n"
       "and sparse MoE) and copies tiktoken.model / tokenizer files for chat and\n"
       "pipe text; vision and MTP tensors are skipped.\n"
@@ -2601,7 +2757,8 @@ void usage() {
       "and the three Q, K, and V biases. Q and K, weights and biases, are\n"
       "interleaved per head so adjacent-pair RoPE matches rotate-half weights.\n"
       "V bias is copied straight. SwiGLU gate and up are packed into fc1.\n"
-      "F16 and BF16 widen to float32 for dense checkpoints. A tied token table is\n"
+      "F16, BF16, and FP8 (F8_E4M3 / F8_E5M2 with optional *_scale_inv / *_scale)\n"
+      "widen to float32 for dense checkpoints. A tied token table is\n"
       "copied onto lm_head. The checkpoint records tie_embeddings as false.\n"
       "whisper writes a WSP1 float32 model.bin and copies config, preprocessor,\n"
       "generation, and tokenizer files for whisper and pipe stt. qwen3_tts writes\n"

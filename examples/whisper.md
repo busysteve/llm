@@ -15,7 +15,7 @@ For the CUDA backend, the architecture defaults to `86`. Pass the GPU you have a
 
 ## Snapshot
 
-`--model` is either a directory converted by `hf import` (`config.json`, `tokenizer.json`, and `model.bin` in `WSP1` format) or a Hugging Face Whisper snapshot directory (`config.json` with `model_type` `whisper`, `tokenizer.json`, and `model.safetensors` or `model.safetensors.index.json`). F32, F16, and BF16 weights widen to float32. `pipe stt --model` on the same directory transcribes WAV frames with this loader.
+`--model` is either a directory converted by `hf import` (`config.json`, `tokenizer.json`, and `model.bin` in `WSP1` format) or a Hugging Face Whisper snapshot directory (`config.json` with `model_type` `whisper`, `tokenizer.json`, and `model.safetensors` or `model.safetensors.index.json`). F32, F16, BF16, F8_E4M3, and F8_E5M2 weights (with optional companion `*_scale_inv`/`*_scale` tensors) widen to float32. Pass `--activation-dtype f32|bf16|fp8-e4m3|fp8-e5m2` to override the activation dtype. `pipe stt --model` on the same directory transcribes WAV frames with this loader.
 
 ```bash
 ./build/hf import openai-whisper-v3-turbo whisper.model

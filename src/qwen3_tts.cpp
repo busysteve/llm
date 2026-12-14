@@ -1563,7 +1563,7 @@ std::unique_ptr<Model> Model::load(nn::Context& ctx, const std::filesystem::path
   const uint64_t block_vram = block_params * 4ull;  // weights only (grads are lazy-zero)
   const uint64_t head_vram = static_cast<uint64_t>(impl->t_vocab) * impl->t_hidden * 4ull;
   const uint64_t arena_vram =
-      ctx.activation_dtype() == nn::DType::BFloat16
+      ctx.activation_dtype() != nn::DType::Float32
           ? static_cast<uint64_t>(std::max<int64_t>(
                 static_cast<int64_t>(impl->t_ff) * 2ll * impl->t_hidden,
                 static_cast<int64_t>(impl->t_vocab) * impl->t_hidden)) * 2ull

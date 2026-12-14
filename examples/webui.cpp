@@ -60,7 +60,8 @@ void usage() {
       "  --thinking on|off           Qwen3/Qwen4 thinking mode (default on)\n"
       "  --reasoning-effort LEVEL    Qwen4 reasoning effort: xhigh|high|low|off\n"
       "  --cuda-layers auto|N        GPU-first layer count on cuda_cpu (default auto)\n"
-      "  --gpu-memory-mb N           cap GPU memory budget in MiB on cuda_cpu\n",
+      "  --gpu-memory-mb N           cap GPU memory budget in MiB on cuda_cpu\n"
+      "  --activation-dtype DTYPE    f32|bf16|fp8-e4m3|fp8-e5m2\n",
       stderr);
 }
 
@@ -755,6 +756,8 @@ int main(int argc, char** argv) {
         placement.cuda_layers = llm::parse_cuda_layers_arg(need(i, argc, argv));
       } else if (flag == "--gpu-memory-mb") {
         placement.gpu_memory_limit_mb = llm::parse_gpu_memory_mb_arg(need(i, argc, argv));
+      } else if (flag == "--activation-dtype") {
+        placement.activation_dtype = llm::parse_activation_dtype_arg(need(i, argc, argv));
       } else {
         throw std::runtime_error(argv[i]);
       }

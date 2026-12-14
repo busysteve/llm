@@ -167,6 +167,7 @@ Most presets use `max_seq_len` 1024. Every `gpt3-*` preset uses 2048. Every `ber
 | `--from HOST PORT` | | listen on TCP and read newline-delimited UTF-8 lines from one connection |
 | `--to HOST PORT` | | connect over TCP and write raw UTF-8 reply lines (no `model>` prefix) |
 | `--keep-open` | | keep `--from` listener open across disconnects and reconnect `--to` automatically |
+| `--activation-dtype DTYPE` | backend default | activation and KV-cache dtype: `f32`, `bf16`, `fp8-e4m3`, or `fp8-e5m2` |
 | `--webui [HOST:]PORT` | | serve a self-contained browser WebUI on `http://HOST:PORT/` (default host `127.0.0.1`) |
 
 ## Browser WebUI (`--webui`)

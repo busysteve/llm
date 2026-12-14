@@ -212,6 +212,7 @@ void usage() {
       "                             its own eos token.\n"
       "  --cuda-layers auto|N       GPU-first layer count on cuda_cpu (default auto)\n"
       "  --gpu-memory-mb N          cap GPU memory budget in MiB on cuda_cpu\n"
+      "  --activation-dtype DTYPE   f32|bf16|fp8-e4m3|fp8-e5m2\n"
       "\n"
       "Each book is one tokenizer string, then encoded with an eos token appended.\n"
       "With --chatml, each document is that string. The default continuation\n"
@@ -332,6 +333,7 @@ Options parse(int argc, char** argv) {
     else if (flag == "--chatml") opt.chatml = true;
     else if (flag == "--cuda-layers") opt.placement.cuda_layers = llm::parse_cuda_layers_arg(need(i, argc, argv));
     else if (flag == "--gpu-memory-mb") opt.placement.gpu_memory_limit_mb = llm::parse_gpu_memory_mb_arg(need(i, argc, argv));
+    else if (flag == "--activation-dtype") opt.placement.activation_dtype = llm::parse_activation_dtype_arg(need(i, argc, argv));
     else throw std::runtime_error(argv[i]);
   }
   if (help) {

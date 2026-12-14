@@ -1,6 +1,7 @@
 #include "llm/qwen4.hpp"
 
 #include "llm/generate.hpp"
+#include "nn/dtype.hpp"
 
 #ifdef LLM_NN_CUDA_CPU
 #include "nn/context.hpp"
@@ -18,6 +19,7 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <condition_variable>
@@ -438,7 +440,9 @@ struct MmapFile {
   }
 };
 
-enum class DType : uint32_t { F32 = 0, F16 = 1, BF16 = 2, I64 = 4 };
+enum class DType : uint32_t { F32 = 0, F16 = 1, BF16 = 2, I64 = 4, F8E4M3 = 5, F8E5M2 = 6 };
+
+inline bool is_fp8(DType dt) { return dt == DType::F8E4M3 || dt == DType::F8E5M2; }
 
 size_t dtype_bytes(DType dt) {
   switch (dt) {
@@ -446,19 +450,45 @@ size_t dtype_bytes(DType dt) {
     case DType::F16: return 2;
     case DType::BF16: return 2;
     case DType::I64: return 8;
+    case DType::F8E4M3: return 1;
+    case DType::F8E5M2: return 1;
   }
   fail("dtype");
 }
+
+enum class ScaleMode : uint8_t { None = 0, Scalar = 1, PerRow = 2, Block2D = 3 };
 
 struct MappedTensor {
   const uint8_t* data = nullptr;
   DType dtype = DType::F32;
   std::vector<int64_t> shape;
   int64_t numel = 0;
+  // Optional FP8 dequantization scale metadata (attached from *_scale_inv / *_scale).
+  ScaleMode scale_mode = ScaleMode::None;
+  std::vector<float> scale;
+  int64_t scale_inner_rows = 1;  // rows per expert (R_e for 3D [E, R_e, C], or R for 2D [R, C])
+  int64_t scale_sr = 1;          // scale rows per matrix/expert
+  int64_t scale_sc = 1;          // scale cols per matrix/expert
+  int64_t scale_block_r = 1;
+  int64_t scale_block_c = 1;
 #ifdef LLM_NN_CUDA_CPU
   std::shared_ptr<nn::Tensor> gpu;
 #endif
 };
+
+inline const float* fp8_lut(DType dt) {
+  static const std::array<float, 256> kE4M3 = [] {
+    std::array<float, 256> t{};
+    for (int i = 0; i < 256; ++i) t[static_cast<size_t>(i)] = nn::fp8_e4m3_to_f32(static_cast<uint8_t>(i));
+    return t;
+  }();
+  static const std::array<float, 256> kE5M2 = [] {
+    std::array<float, 256> t{};
+    for (int i = 0; i < 256; ++i) t[static_cast<size_t>(i)] = nn::fp8_e5m2_to_f32(static_cast<uint8_t>(i));
+    return t;
+  }();
+  return dt == DType::F8E5M2 ? kE5M2.data() : kE4M3.data();
+}
 
 inline float bf16_to_f32(uint16_t bits) {
   const uint32_t u = static_cast<uint32_t>(bits) << 16;
@@ -515,14 +545,48 @@ inline void decode_row_to_f32(const uint8_t* src, DType dt, int64_t n, float* ds
   } else if (dt == DType::F16) {
     const auto* p = reinterpret_cast<const uint16_t*>(src);
     for (int64_t i = 0; i < n; ++i) dst[i] = f16_to_f32(p[i]);
+  } else if (is_fp8(dt)) {
+    const float* lut = fp8_lut(dt);
+    for (int64_t i = 0; i < n; ++i) dst[i] = lut[src[i]];
   } else {
     fail("dtype");
   }
 }
 
+inline void decode_mapped_row_to_f32(const MappedTensor& mt, int64_t global_row, int64_t cols, float* dst) {
+  const size_t stride = static_cast<size_t>(cols) * dtype_bytes(mt.dtype);
+  decode_row_to_f32(mt.data + static_cast<size_t>(global_row) * stride, mt.dtype, cols, dst);
+  if (mt.scale_mode == ScaleMode::None) return;
+  if (mt.scale_mode == ScaleMode::Scalar) {
+    const float s = mt.scale[0];
+    for (int64_t c = 0; c < cols; ++c) dst[c] *= s;
+  } else if (mt.scale_mode == ScaleMode::PerRow) {
+    const float s = mt.scale[static_cast<size_t>(global_row)];
+    for (int64_t c = 0; c < cols; ++c) dst[c] *= s;
+  } else if (mt.scale_mode == ScaleMode::Block2D) {
+    const int64_t e = global_row / mt.scale_inner_rows;
+    const int64_t lr = global_row % mt.scale_inner_rows;
+    const float* srow = mt.scale.data() + static_cast<size_t>(e * mt.scale_sr + lr / mt.scale_block_r) *
+                                              static_cast<size_t>(mt.scale_sc);
+    for (int64_t c = 0; c < cols; ++c) dst[c] *= srow[c / mt.scale_block_c];
+  }
+}
+
 std::vector<float> tensor_to_f32(const MappedTensor& t) {
   std::vector<float> out(static_cast<size_t>(t.numel));
-  decode_row_to_f32(t.data, t.dtype, t.numel, out.data());
+  if (t.scale_mode == ScaleMode::None || t.shape.size() < 2) {
+    decode_row_to_f32(t.data, t.dtype, t.numel, out.data());
+    if (t.scale_mode == ScaleMode::Scalar) {
+      const float s = t.scale[0];
+      for (float& v : out) v *= s;
+    }
+    return out;
+  }
+  const int64_t cols = t.shape.back();
+  const int64_t rows = t.numel / cols;
+  for (int64_t r = 0; r < rows; ++r) {
+    decode_mapped_row_to_f32(t, r, cols, out.data() + static_cast<size_t>(r * cols));
+  }
   return out;
 }
 
@@ -600,9 +664,35 @@ inline float dot_row_f32(const float* w, const float* x, int n) {
 #endif
 }
 
-inline float dot_row(const uint8_t* row_ptr, DType dt, const float* x, int n) {
+inline float dot_row_fp8(const MappedTensor& w, int64_t global_row, const uint8_t* row_ptr, const float* x, int n) {
+  const float* lut = fp8_lut(w.dtype);
+  if (w.scale_mode == ScaleMode::Block2D) {
+    const int64_t e = global_row / w.scale_inner_rows;
+    const int64_t lr = global_row % w.scale_inner_rows;
+    const float* srow = w.scale.data() + static_cast<size_t>(e * w.scale_sr + lr / w.scale_block_r) *
+                                             static_cast<size_t>(w.scale_sc);
+    const int bc = static_cast<int>(w.scale_block_c);
+    float total = 0.f;
+    for (int c0 = 0, b = 0; c0 < n; c0 += bc, ++b) {
+      const int c1 = std::min(n, c0 + bc);
+      float acc = 0.f;
+      for (int c = c0; c < c1; ++c) acc += lut[row_ptr[c]] * x[c];
+      total += acc * srow[b];
+    }
+    return total;
+  }
+  float sum = 0.f;
+  for (int i = 0; i < n; ++i) sum += lut[row_ptr[i]] * x[i];
+  if (w.scale_mode == ScaleMode::Scalar) return sum * w.scale[0];
+  if (w.scale_mode == ScaleMode::PerRow) return sum * w.scale[static_cast<size_t>(global_row)];
+  return sum;
+}
+
+inline float dot_row(const MappedTensor& w, int64_t global_row, const uint8_t* row_ptr, DType dt, const float* x,
+                     int n) {
   if (dt == DType::BF16) return dot_row_bf16(reinterpret_cast<const uint16_t*>(row_ptr), x, n);
   if (dt == DType::F32) return dot_row_f32(reinterpret_cast<const float*>(row_ptr), x, n);
+  if (is_fp8(dt)) return dot_row_fp8(w, global_row, row_ptr, x, n);
   if (dt == DType::F16) {
     const auto* p = reinterpret_cast<const uint16_t*>(row_ptr);
     float sum = 0.f;
@@ -636,9 +726,12 @@ void matvec(ThreadPool& pool, const MappedTensor& w, const float* x, float* y, i
   const uint8_t* base = w.data + static_cast<size_t>(row_offset) * stride;
   const DType dt = w.dtype;
   if (rows >= 64 && static_cast<int64_t>(rows) * cols >= 65536) {
-    pool.parallel_for(rows, [&](int r) { y[r] = dot_row(base + static_cast<size_t>(r) * stride, dt, x, cols); });
+    pool.parallel_for(
+        rows, [&](int r) { y[r] = dot_row(w, row_offset + r, base + static_cast<size_t>(r) * stride, dt, x, cols); });
   } else {
-    for (int r = 0; r < rows; ++r) y[r] = dot_row(base + static_cast<size_t>(r) * stride, dt, x, cols);
+    for (int r = 0; r < rows; ++r) {
+      y[r] = dot_row(w, row_offset + r, base + static_cast<size_t>(r) * stride, dt, x, cols);
+    }
   }
 }
 
@@ -648,10 +741,13 @@ void matvec_add_scaled(ThreadPool& pool, const MappedTensor& w, const float* x, 
   const uint8_t* base = w.data + static_cast<size_t>(row_offset) * stride;
   const DType dt = w.dtype;
   if (rows >= 64 && static_cast<int64_t>(rows) * cols >= 65536) {
-    pool.parallel_for(rows,
-                      [&](int r) { y[r] += scale * dot_row(base + static_cast<size_t>(r) * stride, dt, x, cols); });
+    pool.parallel_for(rows, [&](int r) {
+      y[r] += scale * dot_row(w, row_offset + r, base + static_cast<size_t>(r) * stride, dt, x, cols);
+    });
   } else {
-    for (int r = 0; r < rows; ++r) y[r] += scale * dot_row(base + static_cast<size_t>(r) * stride, dt, x, cols);
+    for (int r = 0; r < rows; ++r) {
+      y[r] += scale * dot_row(w, row_offset + r, base + static_cast<size_t>(r) * stride, dt, x, cols);
+    }
   }
 }
 
@@ -967,10 +1063,10 @@ bool upload_mapped_tensor(nn::Context& ctx, MappedTensor& mt, size_t& uploaded_b
     ctx.synchronize();
     mt.gpu = std::move(t);
     uploaded_bytes += mt.gpu->bytes();
-  } else if (mt.dtype == DType::F16) {
-    std::vector<uint16_t> bf(static_cast<size_t>(mt.numel));
-    const auto* src = reinterpret_cast<const uint16_t*>(mt.data);
-    for (int64_t i = 0; i < mt.numel; ++i) bf[static_cast<size_t>(i)] = f32_to_bf16_bits(f16_to_f32(src[i]));
+  } else if (mt.dtype == DType::F16 || is_fp8(mt.dtype)) {
+    const std::vector<float> f32 = tensor_to_f32(mt);
+    std::vector<uint16_t> bf(f32.size());
+    for (size_t i = 0; i < f32.size(); ++i) bf[i] = f32_to_bf16_bits(f32[i]);
     auto t = std::make_shared<nn::Tensor>(ctx, std::vector<int>{n}, nn::DType::BFloat16, nn::Place::Cuda);
     t->copy_from_host_bf16(bf.data(), mt.numel);
     mt.gpu = std::move(t);
@@ -1232,8 +1328,7 @@ struct Model::Impl {
     const MappedTensor& shard = ple.ngram_shards[lo];
     const int64_t local_row = global_row - ple.shard_row_starts[lo];
     if (local_row < 0 || local_row >= shard.shape[0]) fail("tensor");
-    const size_t stride = static_cast<size_t>(ple.head_dim) * dtype_bytes(shard.dtype);
-    decode_row_to_f32(shard.data + static_cast<size_t>(local_row) * stride, shard.dtype, ple.head_dim, dst);
+    decode_mapped_row_to_f32(shard, local_row, ple.head_dim, dst);
   }
 
   void run_ple(const PleWeights& ple, Model::State::PleState& st, int32_t token_id, float* hyper_io) const {
@@ -1686,8 +1781,7 @@ struct Model::Impl {
 
     // 1. Token embedding replicated across hc_count hyper-connection streams.
     std::vector<float> emb(static_cast<size_t>(H));
-    const size_t emb_stride = static_cast<size_t>(H) * dtype_bytes(embed_tokens.dtype);
-    decode_row_to_f32(embed_tokens.data + static_cast<size_t>(token_id) * emb_stride, embed_tokens.dtype, H, emb.data());
+    decode_mapped_row_to_f32(embed_tokens, token_id, H, emb.data());
 
     std::vector<float> hyper(static_cast<size_t>(hc_hidden));
     for (int s = 0; s < C; ++s) {
@@ -1753,11 +1847,10 @@ struct Model::Impl {
     // 1. Embed all prompt tokens and replicate across hc_count streams.
     std::vector<float> hypers(static_cast<size_t>(T) * static_cast<size_t>(hc_hidden));
     std::vector<float> emb(static_cast<size_t>(H));
-    const size_t emb_stride = static_cast<size_t>(H) * dtype_bytes(embed_tokens.dtype);
     for (int t = 0; t < T; ++t) {
       const int32_t tid = prompt_ids[static_cast<size_t>(t)];
       if (tid < 0 || tid >= cfg.vocab_size) fail("token id");
-      decode_row_to_f32(embed_tokens.data + static_cast<size_t>(tid) * emb_stride, embed_tokens.dtype, H, emb.data());
+      decode_mapped_row_to_f32(embed_tokens, tid, H, emb.data());
       float* dst = hypers.data() + static_cast<size_t>(t) * static_cast<size_t>(hc_hidden);
       for (int s = 0; s < C; ++s) {
         std::memcpy(dst + static_cast<size_t>(s) * static_cast<size_t>(H), emb.data(),
@@ -2163,6 +2256,8 @@ std::unique_ptr<Model> Model::load(nn::Context& ctx, const std::filesystem::path
         else if (dt_j.text == "F16") dt = DType::F16;
         else if (dt_j.text == "BF16") dt = DType::BF16;
         else if (dt_j.text == "I64") dt = DType::I64;
+        else if (dt_j.text == "F8_E4M3") dt = DType::F8E4M3;
+        else if (dt_j.text == "F8_E5M2") dt = DType::F8E5M2;
         else fail("dtype");
         const Json& sh_j = need_key(entry.second, "shape", "tensor");
         const Json& off_j = need_key(entry.second, "data_offsets", "tensor");
@@ -2186,6 +2281,67 @@ std::unique_ptr<Model> Model::load(nn::Context& ctx, const std::filesystem::path
         mt.data = mf.ptr + data_base + static_cast<size_t>(begin);
         tensors.emplace(canonical_tensor_name(entry.first), std::move(mt));
       }
+    }
+  }
+
+  // Attach optional FP8 scale tensors (*_scale_inv / *_scale) to their FP8 weight tensors.
+  for (auto& kv : tensors) {
+    MappedTensor& mt = kv.second;
+    if (!is_fp8(mt.dtype)) continue;
+    const std::string& name = kv.first;
+    std::vector<std::string> candidates = {name + "_scale_inv", name + "_scale"};
+    if (name.size() > 7 && name.compare(name.size() - 7, 7, ".weight") == 0) {
+      const std::string stem = name.substr(0, name.size() - 7);
+      candidates.push_back(stem + ".weight_scale_inv");
+      candidates.push_back(stem + ".weight_scale");
+    }
+    const MappedTensor* sc_t = nullptr;
+    for (const std::string& cand : candidates) {
+      const auto it = tensors.find(cand);
+      if (it != tensors.end()) {
+        sc_t = &it->second;
+        break;
+      }
+    }
+    if (!sc_t) continue;
+    mt.scale = tensor_to_f32(*sc_t);
+    if (sc_t->numel == 1) {
+      mt.scale_mode = ScaleMode::Scalar;
+    } else if (mt.shape.size() == 2) {
+      const int64_t R = mt.shape[0];
+      const int64_t C = mt.shape[1];
+      if ((sc_t->shape.size() == 1 && sc_t->shape[0] == R) ||
+          (sc_t->shape.size() == 2 && sc_t->shape[0] == R && sc_t->shape[1] == 1)) {
+        mt.scale_mode = ScaleMode::PerRow;
+      } else if (sc_t->shape.size() == 2) {
+        mt.scale_mode = ScaleMode::Block2D;
+        mt.scale_inner_rows = R;
+        mt.scale_sr = sc_t->shape[0];
+        mt.scale_sc = sc_t->shape[1];
+        mt.scale_block_r = (R + mt.scale_sr - 1) / mt.scale_sr;
+        mt.scale_block_c = (C + mt.scale_sc - 1) / mt.scale_sc;
+      } else {
+        fail("tensor");
+      }
+    } else if (mt.shape.size() == 3) {
+      const int64_t E = mt.shape[0];
+      const int64_t R = mt.shape[1];
+      const int64_t C = mt.shape[2];
+      if ((sc_t->shape.size() == 2 && sc_t->shape[0] == E && sc_t->shape[1] == R) ||
+          (sc_t->shape.size() == 3 && sc_t->shape[0] == E && sc_t->shape[1] == R && sc_t->shape[2] == 1)) {
+        mt.scale_mode = ScaleMode::PerRow;
+      } else if (sc_t->shape.size() == 3 && sc_t->shape[0] == E) {
+        mt.scale_mode = ScaleMode::Block2D;
+        mt.scale_inner_rows = R;
+        mt.scale_sr = sc_t->shape[1];
+        mt.scale_sc = sc_t->shape[2];
+        mt.scale_block_r = (R + mt.scale_sr - 1) / mt.scale_sr;
+        mt.scale_block_c = (C + mt.scale_sc - 1) / mt.scale_sc;
+      } else {
+        fail("tensor");
+      }
+    } else {
+      fail("tensor");
     }
   }
 

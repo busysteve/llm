@@ -10,13 +10,13 @@ cmake --build build -j --target hf
 ./build/hf self-test
 ```
 
-`import` reads `config.json` and either `model.safetensors` or `model.safetensors.index.json`. F32, F16, and BF16 tensors widen to float32. The written checkpoint has no optimizer. `LoadMode::Inference` can load it.
+`import` reads `config.json` and either `model.safetensors` or `model.safetensors.index.json`. F32, F16, BF16, F8_E4M3, and F8_E5M2 tensors are supported: for dense, Whisper, and Qwen3-TTS checkpoints, FP8 tensors (including companion `*_scale_inv` / `*_scale` scalar, per-row, or 2D block-wise scales such as Qwen3-FP8) are dequantized and widened to float32; for Qwen4 (`Q4M1`), raw FP8 weights and their scale tensors are preserved directly. The written checkpoint has no optimizer. `LoadMode::Inference` can load it.
 
 This step accepts six families:
 
 | `model_type` | Checkpoint | What is kept |
 |---|---|---|
-| `qwen4_moe`, `qwen4_moe_text`, `qwen4_exp`, `qwen4` | `Q4M1` v1 | raw BF16/F32/I64 language-model weights (4-stream Gated Residual Hyper-Connections, PLE n-gram shards, Gated DeltaNet linear attention, Qwen Sparse Attention + QSA indexer, Sparse MoE + gated shared expert; skips `model.visual.*` and `mtp.*`), plus `tiktoken.model` / `tokenizer.json` and configs for `chat` and `pipe text` |
+| `qwen4_moe`, `qwen4_moe_text`, `qwen4_exp`, `qwen4` | `Q4M1` v1 | raw BF16/F16/F32/F8_E4M3/F8_E5M2/I64 language-model weights and companion `*_scale_inv`/`*_scale` tensors (4-stream Gated Residual Hyper-Connections, PLE n-gram shards, Gated DeltaNet linear attention, Qwen Sparse Attention + QSA indexer, Sparse MoE + gated shared expert; skips `model.visual.*` and `mtp.*`), plus `tiktoken.model` / `tokenizer.json` and configs for `chat` and `pipe text` |
 | `qwen3` | version 3 | grouped-query attention, a head dim other than `d_model / heads`, QK-norm, the file's RoPE base, and its RMSNorm epsilon |
 | `qwen2` | version 7 when QKV bias is present, otherwise version 1 or 3 | the three Q, K, and V biases, and no other linear bias |
 | `llama` with no `rope_scaling`, no attention bias, and no sliding window | version 1 when the heads are square and the RoPE base is 10000 | separate Q, K, and V, RMSNorm, SwiGLU |
@@ -74,7 +74,7 @@ Errors print `hf: <reason>` on stderr and the process exits 1.
 | `bias` | `qwen3` or `llama` has `attention_bias` or any linear bias; `qwen2` has a linear bias other than `q_proj`, `k_proj`, and `v_proj`, or those tensors are present while `attention_bias` is false |
 | `window` | a sliding window is on |
 | `tokenizer` | the family's tokenizer file is missing |
-| `dtype` | a tensor is not F32, F16, or BF16 |
+| `dtype` | a tensor is not F32, F16, BF16, F8_E4M3, or F8_E5M2 |
 | `moe` | an expert or router tensor is present |
 | `tensor` | a weight is missing, duplicated, or the wrong shape |
 | `config` | a required hyperparameter is missing or not a positive integer |
@@ -86,7 +86,7 @@ Llama 3 RoPE scaling, Mistral, GPT-2, and BERT stop here. Their graphs are not i
 
 ## Check the converter
 
-`hf self-test` builds a tiny sharded Qwen3 snapshot, a single-file Llama snapshot, a Qwen2 snapshot with QKV bias, a Whisper snapshot, and a sharded Qwen4 MoE + PLE + Gated DeltaNet + QSA snapshot. It checks the Q/K interleave, the gate/up pack, a BF16 widen, an F16 widen, a tied `lm_head` copy, the version byte, `Q4M1` header and skipped visual/MTP tensors, and that the Qwen2 file is version 7 with interleaved Q and K biases and a straight V bias. It also checks that Mixtral, Llama 3 scaling, attention bias on Qwen3 and Llama, a Qwen2 output bias, a missing QKV bias, a sliding window, a missing tokenizer, a bad dtype, and an expert tensor on dense models are rejected. It does not need a GPU or a downloaded model.
+`hf self-test` builds a tiny sharded Qwen3 snapshot, a single-file Llama snapshot, a Qwen2 snapshot with QKV bias, a Whisper snapshot, a sharded Qwen4 MoE + PLE + Gated DeltaNet + QSA snapshot, and an FP8 Qwen3 snapshot (`F8_E4M3` with 2D `weight_scale_inv` plus `F8_E5M2`). It checks the Q/K interleave, the gate/up pack, a BF16 widen, an F16 widen, FP8 dequantization, a tied `lm_head` copy, the version byte, `Q4M1` header and skipped visual/MTP tensors, and that the Qwen2 file is version 7 with interleaved Q and K biases and a straight V bias. It also checks that Mixtral, Llama 3 scaling, attention bias on Qwen3 and Llama, a Qwen2 output bias, a missing QKV bias, a sliding window, a missing tokenizer, a bad dtype, and an expert tensor on dense models are rejected. It does not need a GPU or a downloaded model.
 
 ```bash
 ./build/hf self-test

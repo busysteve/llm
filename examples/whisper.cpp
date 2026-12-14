@@ -60,6 +60,7 @@ void usage() {
       "  --keep-open               keep TCP listener open and reconnect --to automatically\n"
       "  --cuda-layers auto|N      GPU-first layer count on cuda_cpu (default auto)\n"
       "  --gpu-memory-mb N         cap GPU memory budget in MiB on cuda_cpu\n"
+      "  --activation-dtype DTYPE  f32|bf16|fp8-e4m3|fp8-e5m2\n"
       "  --webui [HOST:]PORT       serve a browser WebUI on http://HOST:PORT/ (default host 127.0.0.1)\n",
       stderr);
 }
@@ -340,6 +341,8 @@ int main(int argc, char** argv) {
         placement.cuda_layers = llm::parse_cuda_layers_arg(need(i, argc, argv));
       } else if (flag == "--gpu-memory-mb") {
         placement.gpu_memory_limit_mb = llm::parse_gpu_memory_mb_arg(need(i, argc, argv));
+      } else if (flag == "--activation-dtype") {
+        placement.activation_dtype = llm::parse_activation_dtype_arg(need(i, argc, argv));
       } else if (flag == "--webui") {
         webui_ep = webui::parse_listen(need(i, argc, argv));
       } else if (flag == "-") {
@@ -385,6 +388,7 @@ int main(int argc, char** argv) {
           oss << "{\"mode\":\"whisper\",\"model\":" << webui::json_escape(model_label)
               << ",\"language\":" << webui::json_escape(cfg.language)
               << ",\"task\":" << webui::json_escape(cfg.task)
+              << ",\"activation_dtype\":" << webui::json_escape(llm::activation_dtype_name(ctx.activation_dtype()))
               << ",\"max_new_tokens\":" << cfg.max_new_tokens << "}";
           return webui::json_ok(oss.str());
         }

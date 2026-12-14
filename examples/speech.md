@@ -66,7 +66,7 @@ See [webui](webui.md) for the unified multi-model WebUI.
 
 For Qwen3-TTS, sampling defaults to `--temperature 0.9`, `--top-k 50`, `--top-p 1`, `--repeat-penalty 1.05`, `--max-new-tokens 2048`, `--language english`, and speaker `ryan` (or the first preset speaker). Passing `--temperature 0` selects greedy decoding.
 
-For `llm::speech` checkpoints, sampling defaults to greedy (`--temperature 0`, `--top-k 0`, `--top-p 1`, `--repeat-penalty 1`, `--seed 1`) and `--max-new-tokens 256` (each voice token is 10 ms at 16 kHz). `--pause-ms` inserts silence (in milliseconds) between synthesized lines or `--stream-buffer` fragments.
+For `llm::speech` checkpoints, sampling defaults to greedy (`--temperature 0`, `--top-k 0`, `--top-p 1`, `--repeat-penalty 1`, `--seed 1`) and `--max-new-tokens 256` (each voice token is 10 ms at 16 kHz). `--pause-ms` inserts silence (in milliseconds) between synthesized lines or `--stream-buffer` fragments. Pass `--activation-dtype f32|bf16|fp8-e4m3|fp8-e5m2` to override the activation dtype.
 
 ## When it fails
 

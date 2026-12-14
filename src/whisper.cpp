@@ -363,9 +363,16 @@ struct Entry {
   std::vector<int> shape;
 };
 
+inline uint64_t dtype_width_bytes(std::string_view dt) {
+  if (dt == "F32") return 4u;
+  if (dt == "F16" || dt == "BF16") return 2u;
+  if (dt == "F8_E4M3" || dt == "F8_E5M2") return 1u;
+  fail("dtype");
+}
+
 std::vector<float> read_entry(const Entry& entry) {
   const int64_t numel = shape_product(entry.shape);
-  const uint64_t width = entry.dtype == "F32" ? 4u : 2u;
+  const uint64_t width = dtype_width_bytes(entry.dtype);
   if (entry.nbytes != static_cast<uint64_t>(numel) * width) fail("tensor");
   std::ifstream in(entry.path, std::ios::binary);
   if (!in) fail("model");
@@ -392,6 +399,10 @@ std::vector<float> read_entry(const Entry& entry) {
       uint16_t bits = 0;
       std::memcpy(&bits, raw.data() + static_cast<size_t>(i) * 2, 2);
       value = bf16_to_f32(bits);
+    } else if (entry.dtype == "F8_E4M3") {
+      value = nn::fp8_e4m3_to_f32(raw[static_cast<size_t>(i)]);
+    } else if (entry.dtype == "F8_E5M2") {
+      value = nn::fp8_e5m2_to_f32(raw[static_cast<size_t>(i)]);
     } else {
       fail("dtype");
     }
@@ -421,7 +432,10 @@ void load_shard(std::map<std::string, Entry>& tensors, const std::filesystem::pa
     if (field.second.type != Json::Type::Object) fail("json");
     const Json& dtype = need_key(field.second, "dtype", "json");
     if (dtype.type != Json::Type::String) fail("json");
-    if (dtype.text != "F32" && dtype.text != "F16" && dtype.text != "BF16") fail("dtype");
+    if (dtype.text != "F32" && dtype.text != "F16" && dtype.text != "BF16" &&
+        dtype.text != "F8_E4M3" && dtype.text != "F8_E5M2") {
+      fail("dtype");
+    }
     const Json& shape = need_key(field.second, "shape", "tensor");
     const Json& offsets = need_key(field.second, "data_offsets", "tensor");
     if (shape.type != Json::Type::Array || offsets.type != Json::Type::Array || offsets.arr.size() != 2) {
@@ -437,7 +451,7 @@ void load_shard(std::map<std::string, Entry>& tensors, const std::filesystem::pa
     if (data_off > std::numeric_limits<uint64_t>::max() - static_cast<uint64_t>(begin)) fail("tensor");
     entry.offset = data_off + static_cast<uint64_t>(begin);
     entry.nbytes = static_cast<uint64_t>(end - begin);
-    const uint64_t width = entry.dtype == "F32" ? 4u : 2u;
+    const uint64_t width = dtype_width_bytes(entry.dtype);
     if (entry.nbytes != static_cast<uint64_t>(shape_product(entry.shape)) * width) fail("tensor");
     if (!tensors.emplace(field.first, std::move(entry)).second) fail("tensor");
   }
@@ -459,7 +473,38 @@ std::vector<float> take_tensor(const std::map<std::string, Entry>& tensors, cons
                                const std::vector<int>& shape) {
   const Entry* entry = find_tensor(tensors, name);
   if (!entry || entry->shape != shape) fail("tensor");
-  return read_entry(*entry);
+  std::vector<float> vals = read_entry(*entry);
+  if (entry->dtype == "F8_E4M3" || entry->dtype == "F8_E5M2") {
+    const Entry* sc = find_tensor(tensors, name + "_scale_inv");
+    if (!sc) sc = find_tensor(tensors, name + "_scale");
+    if (sc) {
+      const std::vector<float> scale = read_entry(*sc);
+      if (scale.size() == 1) {
+        for (float& v : vals) v *= scale[0];
+      } else if (shape.size() == 2) {
+        const int R = shape[0];
+        const int C = shape[1];
+        if ((sc->shape.size() == 1 && sc->shape[0] == R) ||
+            (sc->shape.size() == 2 && sc->shape[0] == R && sc->shape[1] == 1)) {
+          for (int r = 0; r < R; ++r) {
+            for (int c = 0; c < C; ++c) vals[static_cast<size_t>(r) * C + c] *= scale[static_cast<size_t>(r)];
+          }
+        } else if (sc->shape.size() == 2) {
+          const int sr = sc->shape[0];
+          const int sc_cols = sc->shape[1];
+          const int br = (R + sr - 1) / sr;
+          const int bc = (C + sc_cols - 1) / sc_cols;
+          for (int r = 0; r < R; ++r) {
+            const float* srow = scale.data() + static_cast<size_t>(r / br) * static_cast<size_t>(sc_cols);
+            for (int c = 0; c < C; ++c) vals[static_cast<size_t>(r) * C + c] *= srow[c / bc];
+          }
+        } else {
+          fail("tensor");
+        }
+      }
+    }
+  }
+  return vals;
 }
 
 std::vector<float> take_optional_tensor(const std::map<std::string, Entry>& tensors, const std::string& name,
@@ -570,6 +615,12 @@ void load_wsp1(std::map<std::string, Entry>& tensors, const std::filesystem::pat
     } else if (dtype_code == 2u) {
       dtype = "BF16";
       width_bytes = 2u;
+    } else if (dtype_code == 3u) {
+      dtype = "F8_E4M3";
+      width_bytes = 1u;
+    } else if (dtype_code == 4u) {
+      dtype = "F8_E5M2";
+      width_bytes = 1u;
     } else {
       fail("dtype");
     }

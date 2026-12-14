@@ -1,6 +1,9 @@
 #pragma once
 
+#include "nn/dtype.hpp"
+
 #include <cstddef>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -20,6 +23,9 @@ struct PlacementConfig {
   size_t gpu_memory_limit_mb = 0;
   // Optional GPU memory reserve headroom in MiB (0 = nnCUDA_CPU default).
   size_t gpu_memory_reserve_mb = 0;
+  // Optional activation dtype override (f32, bf16, fp8-e4m3, fp8-e5m2).
+  // Applies on all backends (CPU, CUDA, CUDA+CPU).
+  std::optional<nn::DType> activation_dtype;
 
   bool has_explicit_override() const {
     return cuda_layers >= 0 || gpu_memory_limit_mb > 0 || gpu_memory_reserve_mb > 0;
@@ -46,6 +52,13 @@ void apply_placement(nn::Transformer& model, const PlacementConfig& cfg, bool fo
 
 // True when any trunk layer or embedding table of model lives on CPU.
 bool is_split(const nn::Transformer& model);
+
+// Parses f32|float32|bf16|bfloat16|fp8|fp8-e4m3|e4m3|fp8-e5m2|e5m2.
+// Throws std::runtime_error("activation_dtype") on invalid input.
+nn::DType parse_activation_dtype_arg(std::string_view text);
+
+// Human-readable name for DType ("f32", "bf16", "fp8-e4m3", "fp8-e5m2").
+const char* activation_dtype_name(nn::DType dtype);
 
 // Human-readable summary of GPU/CPU layer placement, or empty on non-nnCUDA_CPU backends.
 std::string placement_summary(const nn::Transformer& model);

@@ -66,6 +66,7 @@ void usage() {
       "  --keep-open             keep TCP listener open and reconnect --to automatically\n"
       "  --cuda-layers auto|N    GPU-first layer count on cuda_cpu (default auto)\n"
       "  --gpu-memory-mb N       cap GPU memory budget in MiB on cuda_cpu\n"
+      "  --activation-dtype DTYPE f32|bf16|fp8-e4m3|fp8-e5m2\n"
       "  --webui [HOST:]PORT     serve a browser WebUI on http://HOST:PORT/ (default host 127.0.0.1)\n",
       stderr);
 }
@@ -589,6 +590,8 @@ int main(int argc, char** argv) {
         placement.cuda_layers = llm::parse_cuda_layers_arg(need(i, argc, argv));
       } else if (flag == "--gpu-memory-mb") {
         placement.gpu_memory_limit_mb = llm::parse_gpu_memory_mb_arg(need(i, argc, argv));
+      } else if (flag == "--activation-dtype") {
+        placement.activation_dtype = llm::parse_activation_dtype_arg(need(i, argc, argv));
       } else if (flag == "--webui") {
         webui_ep = webui::parse_listen(need(i, argc, argv));
       } else if (!flag.empty() && flag[0] == '-') {
@@ -687,6 +690,7 @@ int main(int argc, char** argv) {
               << ",\"top_k\":" << (qwen_tts ? qwen_cfg.top_k : codec_cfg.top_k)
               << ",\"top_p\":" << (qwen_tts ? qwen_cfg.top_p : codec_cfg.top_p)
               << ",\"repetition_penalty\":" << (qwen_tts ? qwen_cfg.repetition_penalty : codec_cfg.repetition_penalty)
+              << ",\"activation_dtype\":" << webui::json_escape(llm::activation_dtype_name(ctx.activation_dtype()))
               << ",\"seed\":" << seed << "}";
           return webui::json_ok(oss.str());
         }

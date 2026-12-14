@@ -2,6 +2,7 @@
 #include "llm/hf_tokenizer.hpp"
 #include "llm/qwen4.hpp"
 #include "nn/context.hpp"
+#include "nn/dtype.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -155,7 +156,11 @@ void write_q4m1_bin(const std::filesystem::path& path, const std::vector<RawTens
     buf.insert(buf.end(), name.begin(), name.end());
     u32(static_cast<uint32_t>(t.shape.size()));
     for (int64_t d : t.shape) i64(d);
-    u32(t.dtype == "I64" ? 4u : 0u);
+    uint32_t dcode = 0u;
+    if (t.dtype == "I64") dcode = 4u;
+    else if (t.dtype == "F8_E4M3") dcode = 5u;
+    else if (t.dtype == "F8_E5M2") dcode = 6u;
+    u32(dcode);
     pad8();
     buf.insert(buf.end(), t.bytes.begin(), t.bytes.end());
     pad8();
@@ -400,6 +405,111 @@ void run_qwen4_tests() {
     }
   }
 #endif
+
+  // Verify FP8 tensors (F8_E4M3 with 2D & 3D block weight_scale_inv, and F8_E5M2) in both
+  // safetensors and Q4M1 model.bin match the exact dequantized F32 reference.
+  {
+    const std::filesystem::path fp8_hf_dir = root / "fp8_hf";
+    const std::filesystem::path fp8_bin_dir = root / "fp8_bin";
+    const std::filesystem::path fp8_ref_dir = root / "fp8_ref";
+    for (const auto& d : {fp8_hf_dir, fp8_bin_dir, fp8_ref_dir}) {
+      std::filesystem::create_directories(d);
+      write_text(d / "config.json", cfg_json);
+      write_text(d / "tiktoken.model", tiktoken_txt);
+      write_text(d / "tokenizer_config.json", tok_cfg);
+      write_text(d / "generation_config.json", gen_cfg);
+    }
+
+    std::vector<RawTensor> fp8_tensors;
+    std::vector<RawTensor> ref_tensors;
+    for (const RawTensor& t : tensors) {
+      if (t.name == "model.language_model.layers.1.self_attn.q_proj.weight" ||
+          t.name == "model.language_model.layers.0.linear_attn.out_proj.weight") {
+        // 2D F8_E4M3 with 2D block weight_scale_inv (block 4x4).
+        const int64_t rows = t.shape[0];
+        const int64_t cols = t.shape[1];
+        const int64_t br = rows / 4;
+        const int64_t bc = cols / 4;
+        std::vector<float> orig(static_cast<size_t>(rows * cols));
+        std::memcpy(orig.data(), t.bytes.data(), t.bytes.size());
+        std::vector<float> scales(static_cast<size_t>(br * bc));
+        for (size_t i = 0; i < scales.size(); ++i) scales[i] = 0.05f + 0.01f * static_cast<float>(i);
+        std::vector<uint8_t> q(static_cast<size_t>(rows * cols));
+        std::vector<float> deq(static_cast<size_t>(rows * cols));
+        for (int64_t r = 0; r < rows; ++r) {
+          for (int64_t c = 0; c < cols; ++c) {
+            const float s = scales[static_cast<size_t>((r / 4) * bc + (c / 4))];
+            const uint8_t code = nn::f32_to_fp8_e4m3(orig[static_cast<size_t>(r * cols + c)] / s);
+            q[static_cast<size_t>(r * cols + c)] = code;
+            deq[static_cast<size_t>(r * cols + c)] = nn::fp8_e4m3_to_f32(code) * s;
+          }
+        }
+        fp8_tensors.push_back(RawTensor{t.name, "F8_E4M3", t.shape, std::move(q)});
+        fp8_tensors.push_back(RawTensor{t.name + "_scale_inv", "F32", {br, bc}, f32_bytes(scales)});
+        ref_tensors.push_back(RawTensor{t.name, "F32", t.shape, f32_bytes(deq)});
+      } else if (t.name == "model.language_model.layers.1.mlp.experts.gate_up_proj") {
+        // 3D MoE F8_E4M3 with 3D block scale_inv [4, 2, 2].
+        const int64_t E = t.shape[0], R = t.shape[1], C = t.shape[2];
+        const int64_t br = R / 4, bc = C / 4;
+        std::vector<float> orig(static_cast<size_t>(E * R * C));
+        std::memcpy(orig.data(), t.bytes.data(), t.bytes.size());
+        std::vector<float> scales(static_cast<size_t>(E * br * bc));
+        for (size_t i = 0; i < scales.size(); ++i) scales[i] = 0.04f + 0.005f * static_cast<float>(i);
+        std::vector<uint8_t> q(static_cast<size_t>(E * R * C));
+        std::vector<float> deq(static_cast<size_t>(E * R * C));
+        for (int64_t e = 0; e < E; ++e) {
+          for (int64_t r = 0; r < R; ++r) {
+            for (int64_t c = 0; c < C; ++c) {
+              const size_t idx = static_cast<size_t>((e * R + r) * C + c);
+              const float s = scales[static_cast<size_t>((e * br + (r / 4)) * bc + (c / 4))];
+              const uint8_t code = nn::f32_to_fp8_e4m3(orig[idx] / s);
+              q[idx] = code;
+              deq[idx] = nn::fp8_e4m3_to_f32(code) * s;
+            }
+          }
+        }
+        fp8_tensors.push_back(RawTensor{t.name, "F8_E4M3", t.shape, std::move(q)});
+        fp8_tensors.push_back(RawTensor{t.name + "_scale_inv", "F32", {E, br, bc}, f32_bytes(scales)});
+        ref_tensors.push_back(RawTensor{t.name, "F32", t.shape, f32_bytes(deq)});
+      } else if (t.name == "model.language_model.layers.1.self_attn.o_proj.weight" ||
+                 t.name == "lm_head.weight") {
+        // Unscaled F8_E5M2 tensors.
+        const size_t n = t.bytes.size() / 4;
+        std::vector<float> orig(n);
+        std::memcpy(orig.data(), t.bytes.data(), t.bytes.size());
+        std::vector<uint8_t> q(n);
+        std::vector<float> deq(n);
+        for (size_t i = 0; i < n; ++i) {
+          q[i] = nn::f32_to_fp8_e5m2(orig[i]);
+          deq[i] = nn::fp8_e5m2_to_f32(q[i]);
+        }
+        fp8_tensors.push_back(RawTensor{t.name, "F8_E5M2", t.shape, std::move(q)});
+        ref_tensors.push_back(RawTensor{t.name, "F32", t.shape, f32_bytes(deq)});
+      } else {
+        fp8_tensors.push_back(t);
+        ref_tensors.push_back(t);
+      }
+    }
+
+    write_safetensors(fp8_hf_dir / "model.safetensors", fp8_tensors);
+    write_q4m1_bin(fp8_bin_dir / "model.bin", fp8_tensors);
+    write_safetensors(fp8_ref_dir / "model.safetensors", ref_tensors);
+
+    auto m_fp8_hf = llm::qwen4::Model::load(ctx, fp8_hf_dir);
+    auto m_fp8_bin = llm::qwen4::Model::load(ctx, fp8_bin_dir);
+    auto m_fp8_ref = llm::qwen4::Model::load(ctx, fp8_ref_dir);
+    auto st_fp8_hf = m_fp8_hf->create_state();
+    auto st_fp8_bin = m_fp8_bin->create_state();
+    auto st_fp8_ref = m_fp8_ref->create_state();
+    const std::vector<float> l_hf = m_fp8_hf->prefill(full_seq, *st_fp8_hf);
+    const std::vector<float> l_bin = m_fp8_bin->prefill(full_seq, *st_fp8_bin);
+    const std::vector<float> l_ref = m_fp8_ref->prefill(full_seq, *st_fp8_ref);
+    for (size_t i = 0; i < 12; ++i) {
+      CHECK(std::isfinite(l_hf[i]));
+      CHECK(std::fabs(l_hf[i] - l_bin[i]) < 1e-6f);
+      CHECK(std::fabs(l_hf[i] - l_ref[i]) < 1e-5f);
+    }
+  }
 
   std::filesystem::remove_all(root);
 }

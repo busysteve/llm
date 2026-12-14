@@ -1,6 +1,6 @@
 # How to run train_bench
 
-`train_bench` is the training benchmark in [`train_bench.cpp`](train_bench.cpp). It times eight optimizer steps of `presets::tiny` after one warmup step and prints tokens per second. The run has to finish with a finite loss and a changed token embedding. It takes no arguments. It is a separate program from `llm_tests`.
+`train_bench` is the training benchmark in [`train_bench.cpp`](train_bench.cpp). It times eight optimizer steps of `presets::tiny` after one warmup step and prints tokens per second. The run has to finish with a finite loss and a changed token embedding. Pass `--activation-dtype f32|bf16|fp8-e4m3|fp8-e5m2` to override the activation dtype. It is a separate program from `llm_tests`.
 
 Build from the repository root. Requirements are in the [README](../README.md).
 
@@ -35,7 +35,7 @@ The model is `presets::tiny` at vocab 320: 4 layers, width 256, 4 heads, feed-fo
 The warmup step launches the kernels. The clock starts after that step has finished on the device and stops after the eighth timed step has finished. Each timed step scores `batch * seq` tokens, so the run scores 2048 tokens. The step log is printed, then one summary line:
 
 ```
-benchmark preset=tiny layers=4 d_model=256 heads=4 d_ff=768 vocab=320 batch=4 seq=64 steps=8 tokens=2048 seconds=<seconds> tokens_per_s=<rate>
+benchmark preset=tiny layers=4 d_model=256 heads=4 d_ff=768 vocab=320 batch=4 seq=64 dtype=<dtype> steps=8 tokens=2048 seconds=<seconds> tokens_per_s=<rate>
 ```
 
 A successful run exits 0. The temp directory `llm-train-bench/` is removed before the process exits. This program leaves no `model.bin`.
