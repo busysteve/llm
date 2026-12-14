@@ -4,6 +4,7 @@
 #include "llm/qwen4.hpp"
 #include "llm/tokenizer.hpp"
 #include "tcp_stream.hpp"
+#include "webui.hpp"
 
 #include "nn/transformer.hpp"
 
@@ -41,8 +42,10 @@ struct Options {
   llm::ChatWrap wrap = llm::ChatWrap::Dialogue;
   std::optional<tcp_stream::Endpoint> from;
   std::optional<tcp_stream::Endpoint> to;
+  std::optional<tcp_stream::Endpoint> webui;
   bool keep_open = false;
   llm::PlacementConfig placement;
+  bool wrap_explicit = false;
 };
 
 void usage() {
@@ -81,6 +84,7 @@ void usage() {
       "  --keep-open                    keep TCP listener open and reconnect --to automatically\n"
       "  --cuda-layers auto|N           GPU-first layer count on cuda_cpu (default auto)\n"
       "  --gpu-memory-mb N              cap GPU memory budget in MiB on cuda_cpu\n"
+      "  --webui [HOST:]PORT            serve a browser WebUI on http://HOST:PORT/ (default host 127.0.0.1)\n"
       "\n"
       "--from and --to stream raw newline-delimited UTF-8 lines (no you>/model>\n"
       "prefixes on the TCP stream). With both, chat listens, connects downstream,\n"
@@ -157,11 +161,13 @@ Options parse(int argc, char** argv) {
         throw std::runtime_error("template");
       }
       opt.wrap = llm::ChatWrap::Plain;
+      opt.wrap_explicit = true;
     } else if (flag == "--chatml") {
       if (opt.wrap != llm::ChatWrap::Dialogue && opt.wrap != llm::ChatWrap::ChatML) {
         throw std::runtime_error("template");
       }
       opt.wrap = llm::ChatWrap::ChatML;
+      opt.wrap_explicit = true;
     } else if (flag == "--template") {
       const std::string name = need(i, argc, argv);
       if (opt.wrap == llm::ChatWrap::Plain || opt.wrap == llm::ChatWrap::ChatML) {
@@ -172,6 +178,7 @@ Options parse(int argc, char** argv) {
       else if (name == "qwen3") opt.wrap = llm::ChatWrap::Qwen3;
       else if (name == "qwen4") opt.wrap = llm::ChatWrap::Qwen4;
       else throw std::runtime_error("template");
+      opt.wrap_explicit = true;
     } else if (flag == "--thinking") {
       const std::string value = need(i, argc, argv);
       if (value != "on" && value != "off") throw std::runtime_error("thinking");
@@ -196,6 +203,8 @@ Options parse(int argc, char** argv) {
       opt.placement.cuda_layers = llm::parse_cuda_layers_arg(need(i, argc, argv));
     } else if (flag == "--gpu-memory-mb") {
       opt.placement.gpu_memory_limit_mb = llm::parse_gpu_memory_mb_arg(need(i, argc, argv));
+    } else if (flag == "--webui") {
+      opt.webui = webui::parse_listen(need(i, argc, argv));
     } else throw std::runtime_error(argv[i]);
   }
   if (help) {
@@ -207,6 +216,7 @@ Options parse(int argc, char** argv) {
     throw std::runtime_error("model");
   }
   if (opt.from && opt.once) throw std::runtime_error("--from");
+  if (opt.webui && (opt.once || opt.from || opt.to || opt.keep_open)) throw std::runtime_error("--webui");
   if (opt.keep_open && !opt.from && !opt.to) throw std::runtime_error("--keep-open");
   if (opt.keep_open && opt.once) throw std::runtime_error("--keep-open");
   if (opt.thinking && opt.wrap != llm::ChatWrap::Qwen3 && opt.wrap != llm::ChatWrap::Qwen4) {
@@ -394,6 +404,147 @@ int main(int argc, char** argv) {
     }
     const bool thinking = opt.thinking.value_or(true);
     std::mt19937 rng(static_cast<uint32_t>(opt.seed));
+
+  if (opt.webui) {
+      llm::ChatWrap default_wrap = opt.wrap;
+      if (!opt.wrap_explicit && qwen4_model) default_wrap = llm::ChatWrap::Qwen4;
+      auto wrap_name = [](llm::ChatWrap w) -> const char* {
+        switch (w) {
+          case llm::ChatWrap::Dialogue: return "dialogue";
+          case llm::ChatWrap::Plain: return "plain";
+          case llm::ChatWrap::ChatML: return "chatml";
+          case llm::ChatWrap::Qwen: return "qwen";
+          case llm::ChatWrap::Qwen25: return "qwen2.5";
+          case llm::ChatWrap::Qwen3: return "qwen3";
+          case llm::ChatWrap::Qwen4: return "qwen4";
+        }
+        return "dialogue";
+      };
+      auto parse_wrap = [](std::string_view s) -> llm::ChatWrap {
+        if (s == "dialogue") return llm::ChatWrap::Dialogue;
+        if (s == "plain") return llm::ChatWrap::Plain;
+        if (s == "chatml") return llm::ChatWrap::ChatML;
+        if (s == "qwen") return llm::ChatWrap::Qwen;
+        if (s == "qwen2.5") return llm::ChatWrap::Qwen25;
+        if (s == "qwen3") return llm::ChatWrap::Qwen3;
+        if (s == "qwen4") return llm::ChatWrap::Qwen4;
+        throw std::runtime_error("template");
+      };
+      std::string model_label = opt.model.filename().string();
+      if (model_label.empty()) model_label = opt.model.string();
+      std::string model_kind = "causal";
+      if (qwen4_model) {
+        model_kind = "qwen4";
+      } else if (loaded) {
+        const auto& tc = std::get<nn::TransformerConfig>(loaded->model.network().config());
+        if (!tc.causal) model_kind = "bert";
+      }
+
+      std::mutex mu;
+      std::vector<llm::ChatTurn> turns;
+      const std::string page = webui::chat_page_html();
+      webui::Server server;
+      server.run_blocking(opt.webui->host, opt.webui->port, [&](const webui::Request& req) -> webui::Response {
+        if (req.method == "GET" && (req.path == "/" || req.path == "/index.html")) {
+          return webui::html_ok(page);
+        }
+        if (req.method == "GET" && req.path == "/api/info") {
+          std::lock_guard<std::mutex> lk(mu);
+          std::ostringstream oss;
+          oss << "{\"mode\":\"chat\",\"model\":" << webui::json_escape(model_label)
+              << ",\"kind\":" << webui::json_escape(model_kind)
+              << ",\"max_seq_len\":" << max_seq_len
+              << ",\"template\":" << webui::json_escape(wrap_name(default_wrap))
+              << ",\"thinking\":" << (thinking ? "true" : "false")
+              << ",\"reasoning_effort\":" << webui::json_escape(opt.reasoning_effort)
+              << ",\"max_new_tokens\":" << opt.max_new_tokens
+              << ",\"temperature\":" << opt.temperature
+              << ",\"top_k\":" << opt.top_k
+              << ",\"top_p\":" << opt.top_p
+              << ",\"repetition_penalty\":" << opt.repetition_penalty
+              << ",\"seed\":" << opt.seed
+              << ",\"turns\":" << turns.size() << "}";
+          return webui::json_ok(oss.str());
+        }
+        if (req.method == "POST" && req.path == "/api/reset") {
+          std::lock_guard<std::mutex> lk(mu);
+          turns.clear();
+          return webui::json_ok("{\"ok\":true}");
+        }
+        if (req.method == "POST" && req.path == "/api/chat") {
+          llm_example::Json j;
+          try {
+            j = llm_example::parse_json(req.body);
+          } catch (...) {
+            return webui::json_error(400, "invalid json");
+          }
+          const auto* msg_j = j.find("message");
+          if (!msg_j || msg_j->kind != llm_example::Json::Kind::String || msg_j->s.empty()) {
+            return webui::json_error(400, "message is required");
+          }
+          llm::GenerateConfig rcfg = cfg;
+          llm::ChatWrap rwrap = default_wrap;
+          bool rthink = thinking;
+          std::string reffort = opt.reasoning_effort;
+          int rseed = opt.seed;
+          try {
+            if (const auto* v = j.find("template"); v && v->kind == llm_example::Json::Kind::String) {
+              rwrap = parse_wrap(v->s);
+            }
+            if (const auto* v = j.find("thinking"); v && v->kind == llm_example::Json::Kind::Bool) rthink = v->b;
+            if (const auto* v = j.find("reasoning_effort"); v && v->kind == llm_example::Json::Kind::String) {
+              if (!v->s.empty() && v->s != "xhigh" && v->s != "high" && v->s != "low" && v->s != "off") {
+                return webui::json_error(400, "invalid reasoning_effort");
+              }
+              reffort = v->s;
+            }
+            if (const auto* v = j.find("max_new_tokens"); v && v->kind == llm_example::Json::Kind::Number) {
+              rcfg.max_new_tokens = static_cast<int>(v->n);
+            }
+            if (const auto* v = j.find("temperature"); v && v->kind == llm_example::Json::Kind::Number) {
+              rcfg.temperature = static_cast<float>(v->n);
+            }
+            if (const auto* v = j.find("top_k"); v && v->kind == llm_example::Json::Kind::Number) {
+              rcfg.top_k = static_cast<int>(v->n);
+            }
+            if (const auto* v = j.find("top_p"); v && v->kind == llm_example::Json::Kind::Number) {
+              rcfg.top_p = static_cast<float>(v->n);
+            }
+            if (const auto* v = j.find("repetition_penalty"); v && v->kind == llm_example::Json::Kind::Number) {
+              rcfg.repetition_penalty = static_cast<float>(v->n);
+            }
+            if (const auto* v = j.find("seed"); v && v->kind == llm_example::Json::Kind::Number) {
+              rseed = static_cast<int>(v->n);
+            }
+          } catch (const std::exception& err) {
+            return webui::json_error(400, err.what());
+          }
+          if (llm::chat_uses_chatml(rwrap)) rcfg.encode_options = llm::EncodeOptions{};
+          else rcfg.encode_options.reset();
+
+          std::lock_guard<std::mutex> lk(mu);
+          if (rseed != opt.seed) rng.seed(static_cast<uint32_t>(rseed));
+          const auto t0 = std::chrono::steady_clock::now();
+          std::string shown;
+          if (!take_turn(*tok, engine, rcfg, rng, turns, msg_j->s, max_seq_len, rwrap, rthink, reffort, shown)) {
+            return webui::json_error(400, "max_seq_len");
+          }
+          const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::steady_clock::now() - t0)
+                              .count();
+          const webui::SplitReply split = webui::split_thought_and_reply(shown);
+          std::ostringstream oss;
+          oss << "{\"reply\":" << webui::json_escape(split.content)
+              << ",\"raw_reply\":" << webui::json_escape(shown)
+              << ",\"thought\":" << webui::json_escape(split.thought)
+              << ",\"turns\":" << turns.size()
+              << ",\"elapsed_ms\":" << ms << "}";
+          return webui::json_ok(oss.str());
+        }
+        return webui::json_error(404, "not found");
+      });
+      return 0;
+    }
 
     if (opt.once && opt.once->empty()) throw std::runtime_error("prompt");
     tcp_stream::OwnedFd listener;

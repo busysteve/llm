@@ -132,6 +132,9 @@ target_link_libraries(pipe PRIVATE llm)
 add_executable(whisper examples/whisper.cpp)
 target_link_libraries(whisper PRIVATE llm)
 
+add_executable(webui examples/webui.cpp)
+target_link_libraries(webui PRIVATE llm)
+
 add_executable(gguf examples/gguf.cpp)
 add_executable(hf examples/hf.cpp)
 
@@ -149,11 +152,11 @@ endif()
 # nnROCm device code is linked by the HIP compiler. Host objects stay C++.
 # nnArc device code is linked with -fsycl. gguf does not link nn.
 if(NN_IS_ROCM)
-  set_target_properties(llm_tests train_tiny train_bench train_chat train_bert_chat train_data chat finetune reinforce voice speech pipe whisper
+  set_target_properties(llm_tests train_tiny train_bench train_chat train_bert_chat train_data chat finetune reinforce voice speech pipe whisper webui
     PROPERTIES LINKER_LANGUAGE HIP)
 endif()
 if(NN_IS_ARC)
-  foreach(llm_bin llm_tests train_tiny train_bench train_chat train_bert_chat train_data chat finetune reinforce voice speech pipe whisper)
+  foreach(llm_bin llm_tests train_tiny train_bench train_chat train_bert_chat train_data chat finetune reinforce voice speech pipe whisper webui)
     target_compile_options(${llm_bin} PRIVATE -fsycl)
     target_link_options(${llm_bin} PRIVATE -fsycl)
   endforeach()

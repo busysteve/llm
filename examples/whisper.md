@@ -64,6 +64,16 @@ arecord -f S16_LE -r 16000 -c 1 -t raw \
 ./build/whisper --model whisper.model --stream --from 0.0.0.0 9100 --to 127.0.0.1 9101 --keep-open
 ```
 
+## Browser WebUI (`--webui`)
+
+Pass `--webui PORT` or `--webui HOST:PORT` (incompatible with `--from`, `--to`, `--keep-open`, `--stream`, and input files) to launch a browser Speech-to-Text interface with microphone recording (encoded to 16 kHz mono WAV in the browser) and `.wav` file upload:
+
+```bash
+./build/whisper --model openai-whisper-v3-turbo --webui 8081
+```
+
+See [webui](webui.md) for the unified multi-model WebUI.
+
 When a file path is given without `--raw`, the file is PCM16 mono or stereo WAV, read by `speech::read_wav`. Samples are resampled to 16 kHz. Each window holds `160 * 2 * max_source_positions` samples (480000 for the official 1500-frame encoder) and is zero-padded before a 400-point FFT with hop 160. Decoding is greedy. The window transcripts are joined, and one leading space is removed. Encoder self-attention and decoder self-attention run on the device. Cross-attention scores for each new token run on the host, so a large snapshot spends most of a 30 second window there.
 
 `self-test` sets the context activation dtype to float32, then checks that 640 samples of silence transcribe as `hi`.

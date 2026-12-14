@@ -52,6 +52,16 @@ Pass `--from HOST PORT` to listen on TCP and read UTF-8 text from an incoming co
 ./build/speech --model voice.model --speaker ryan --stream-buffer 200 --from 0.0.0.0 9102 --to 192.168.1.40 9103 --keep-open
 ```
 
+## Browser WebUI (`--webui`)
+
+Pass `--webui PORT` or `--webui HOST:PORT` (incompatible with `--from`, `--to`, `--keep-open`, `--out`, `--wav`, and positional text) to launch a browser Text-to-Speech interface with inline `<audio>` playback, `.wav` downloads, and dynamic Qwen3-TTS speaker/language controls:
+
+```bash
+./build/speech --model voice.model --webui 8082
+```
+
+See [webui](webui.md) for the unified multi-model WebUI.
+
 ## Sampling
 
 For Qwen3-TTS, sampling defaults to `--temperature 0.9`, `--top-k 50`, `--top-p 1`, `--repeat-penalty 1.05`, `--max-new-tokens 2048`, `--language english`, and speaker `ryan` (or the first preset speaker). Passing `--temperature 0` selects greedy decoding.

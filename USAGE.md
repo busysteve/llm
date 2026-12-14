@@ -426,3 +426,12 @@ A missing directory or weight file throws `std::runtime_error("model")`. A `mode
 `examples/pipe.cpp` is the stdin and stdout pipeline. Stages exchange frames. A frame is little-endian: four bytes `LMP1`, one kind byte (`1` text, `2` WAV), three zero bytes, a `uint32` payload length, then the payload. The payload is at most 64 MiB. A text payload is UTF-8. A WAV payload is a PCM16 file.
 
 `stt` reads WAV frames and writes text. It loads a Whisper snapshot when `config.json` has `model_type` `whisper`, and it loads `DIR/model.bin` for the speech codec. `--language` and `--task` set the Whisper prompt and default to `en` and `transcribe`. A Whisper snapshot keeps the greedy stt defaults: temperature 0, top-k 0, top-p 1, and repetition penalty 1. `text` reads text and writes text, and keeps the chat transcript for the life of the process. `tts` reads text and writes WAV. `lines`, `cat`, `wav`, `raw`, and `play` convert between frames and ordinary stdin or stdout. `send` and `recv` copy frames over one TCP connection. `--from HOST PORT` listens and reads. `--to HOST PORT` connects and writes. A stage with both listens, connects downstream, then accepts. The walkthrough is [examples/pipe.md](examples/pipe.md).
+
+## WebUI
+
+`examples/webui.hpp` provides a zero-dependency POSIX HTTP/1.1 server and embedded HTML/CSS/JS pages shared across the model-running examples:
+
+- `examples/chat.cpp`, `examples/whisper.cpp`, and `examples/speech.cpp` accept `--webui [HOST:]PORT` (default host `127.0.0.1`) to serve a dedicated browser UI for the loaded model.
+- `examples/webui.cpp` (`./build/webui`) is a unified multi-model WebUI that scans `--models-dir` for `qwen4`, `chat`/`bert`, `whisper`, `qwen3_tts`, and `speech` directories, loads or switches models live from the browser, and runs Chat, Speech-to-Text, Text-to-Speech, and full Voice Chat (browser microphone -> Whisper -> Chat -> Speech).
+
+Run `./build/webui self-test` to verify the HTTP server, model discovery, dynamic loading, chat generation, and WAV synthesis over loopback TCP. The walkthrough is [examples/webui.md](examples/webui.md).

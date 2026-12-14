@@ -2,6 +2,7 @@
 #include "llm/speech.hpp"
 #include "llm/whisper.hpp"
 #include "tcp_stream.hpp"
+#include "webui.hpp"
 
 #include "nn/context.hpp"
 
@@ -58,7 +59,8 @@ void usage() {
       "  --to HOST PORT            connect over TCP and write transcript lines\n"
       "  --keep-open               keep TCP listener open and reconnect --to automatically\n"
       "  --cuda-layers auto|N      GPU-first layer count on cuda_cpu (default auto)\n"
-      "  --gpu-memory-mb N         cap GPU memory budget in MiB on cuda_cpu\n",
+      "  --gpu-memory-mb N         cap GPU memory budget in MiB on cuda_cpu\n"
+      "  --webui [HOST:]PORT       serve a browser WebUI on http://HOST:PORT/ (default host 127.0.0.1)\n",
       stderr);
 }
 
@@ -270,6 +272,7 @@ int main(int argc, char** argv) {
       nn::Context ctx;
       llm::whisper::self_test(ctx);
       tcp_stream::self_test_loopback();
+      webui::self_test();
       std::puts("ok");
       return 0;
     }
@@ -278,6 +281,7 @@ int main(int argc, char** argv) {
     std::string input;
     std::optional<tcp_stream::Endpoint> from;
     std::optional<tcp_stream::Endpoint> to;
+    std::optional<tcp_stream::Endpoint> webui_ep;
     bool keep_open = false;
     llm::whisper::Config cfg;
     llm::whisper::StreamConfig stream_cfg;
@@ -336,6 +340,8 @@ int main(int argc, char** argv) {
         placement.cuda_layers = llm::parse_cuda_layers_arg(need(i, argc, argv));
       } else if (flag == "--gpu-memory-mb") {
         placement.gpu_memory_limit_mb = llm::parse_gpu_memory_mb_arg(need(i, argc, argv));
+      } else if (flag == "--webui") {
+        webui_ep = webui::parse_listen(need(i, argc, argv));
       } else if (flag == "-") {
         if (!input.empty()) throw std::runtime_error(flag);
         input = flag;
@@ -357,6 +363,69 @@ int main(int argc, char** argv) {
     }
     if (keep_open && !from && !to) {
       throw std::runtime_error("--keep-open");
+    }
+    if (webui_ep && (from || to || keep_open || stream_mode || !input.empty())) {
+      throw std::runtime_error("--webui");
+    }
+    if (webui_ep) {
+      nn::Context ctx;
+      llm::configure_context(ctx, placement, /*for_training=*/false);
+      const std::unique_ptr<llm::whisper::Model> loaded = llm::whisper::Model::load(ctx, model);
+      std::string model_label = std::filesystem::path(model).filename().string();
+      if (model_label.empty()) model_label = model;
+      std::mutex mu;
+      const std::string page = webui::whisper_page_html();
+      webui::Server server;
+      server.run_blocking(webui_ep->host, webui_ep->port, [&](const webui::Request& req) -> webui::Response {
+        if (req.method == "GET" && (req.path == "/" || req.path == "/index.html")) {
+          return webui::html_ok(page);
+        }
+        if (req.method == "GET" && req.path == "/api/info") {
+          std::ostringstream oss;
+          oss << "{\"mode\":\"whisper\",\"model\":" << webui::json_escape(model_label)
+              << ",\"language\":" << webui::json_escape(cfg.language)
+              << ",\"task\":" << webui::json_escape(cfg.task)
+              << ",\"max_new_tokens\":" << cfg.max_new_tokens << "}";
+          return webui::json_ok(oss.str());
+        }
+        if (req.method == "POST" && req.path == "/api/transcribe") {
+          if (req.body.empty()) return webui::json_error(400, "empty audio body");
+          llm::whisper::Config rcfg = cfg;
+          if (auto v = webui::query_param(req.query, "language"); v && !v->empty()) rcfg.language = *v;
+          if (auto v = webui::query_param(req.query, "task"); v && !v->empty()) rcfg.task = *v;
+          if (auto v = webui::query_param(req.query, "max_new_tokens"); v && !v->empty()) {
+            try {
+              rcfg.max_new_tokens = parse_int(*v, 0, 1000000, "max_new_tokens");
+            } catch (const std::exception& err) {
+              return webui::json_error(400, err.what());
+            }
+          }
+          try {
+            validate_whisper_cfg(rcfg);
+          } catch (const std::exception& err) {
+            return webui::json_error(400, err.what());
+          }
+          std::vector<unsigned char> bytes(req.body.begin(), req.body.end());
+          llm::speech::Wave wave;
+          try {
+            if (looks_like_wav(bytes)) wave = llm::speech::read_wav(bytes);
+            else wave = decode_raw_s16le(bytes, rate, channels);
+          } catch (const std::exception& err) {
+            return webui::json_error(400, err.what());
+          }
+          std::lock_guard<std::mutex> lk(mu);
+          const auto t0 = std::chrono::steady_clock::now();
+          const std::string text = loaded->transcribe(wave, rcfg);
+          const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::steady_clock::now() - t0)
+                              .count();
+          std::ostringstream oss;
+          oss << "{\"text\":" << webui::json_escape(text) << ",\"elapsed_ms\":" << ms << "}";
+          return webui::json_ok(oss.str());
+        }
+        return webui::json_error(404, "not found");
+      });
+      return 0;
     }
     const bool from_stream = from.has_value() || input.empty() || input == "-";
     if (stream_mode) {

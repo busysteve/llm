@@ -167,6 +167,18 @@ Most presets use `max_seq_len` 1024. Every `gpt3-*` preset uses 2048. Every `ber
 | `--from HOST PORT` | | listen on TCP and read newline-delimited UTF-8 lines from one connection |
 | `--to HOST PORT` | | connect over TCP and write raw UTF-8 reply lines (no `model>` prefix) |
 | `--keep-open` | | keep `--from` listener open across disconnects and reconnect `--to` automatically |
+| `--webui [HOST:]PORT` | | serve a self-contained browser WebUI on `http://HOST:PORT/` (default host `127.0.0.1`) |
+
+## Browser WebUI (`--webui`)
+
+Pass `--webui PORT` or `--webui HOST:PORT` (incompatible with `--once`, `--from`, `--to`, and `--keep-open`) to launch an embedded HTTP/1.1 server with a browser chat interface (supporting template selection, thinking/reasoning-effort controls, sampling parameters, and collapsible thought blocks):
+
+```bash
+./build/chat --model qwen4-run --template qwen4 --webui 8080
+./build/chat --model chat-run --webui 0.0.0.0:8080
+```
+
+For a unified multi-model WebUI that can also run Whisper STT, Speech/Qwen3-TTS, and Voice Chat, see [webui](webui.md).
 
 ## TCP/IP streaming (`--from` / `--to` / `--keep-open`)
 

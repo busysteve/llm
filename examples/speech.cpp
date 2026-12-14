@@ -5,6 +5,7 @@
 #include "llm/speech.hpp"
 #include "llm/train.hpp"
 #include "tcp_stream.hpp"
+#include "webui.hpp"
 
 #include "nn/context.hpp"
 #include "nn/optim.hpp"
@@ -64,7 +65,8 @@ void usage() {
       "  --to HOST PORT          connect over TCP and write audio output\n"
       "  --keep-open             keep TCP listener open and reconnect --to automatically\n"
       "  --cuda-layers auto|N    GPU-first layer count on cuda_cpu (default auto)\n"
-      "  --gpu-memory-mb N       cap GPU memory budget in MiB on cuda_cpu\n",
+      "  --gpu-memory-mb N       cap GPU memory budget in MiB on cuda_cpu\n"
+      "  --webui [HOST:]PORT     serve a browser WebUI on http://HOST:PORT/ (default host 127.0.0.1)\n",
       stderr);
 }
 
@@ -511,6 +513,7 @@ int main(int argc, char** argv) {
     std::optional<std::filesystem::path> out_file;
     std::optional<tcp_stream::Endpoint> from;
     std::optional<tcp_stream::Endpoint> to;
+    std::optional<tcp_stream::Endpoint> webui_ep;
     bool keep_open = false;
     std::string speaker;
     std::string language = "english";
@@ -586,6 +589,8 @@ int main(int argc, char** argv) {
         placement.cuda_layers = llm::parse_cuda_layers_arg(need(i, argc, argv));
       } else if (flag == "--gpu-memory-mb") {
         placement.gpu_memory_limit_mb = llm::parse_gpu_memory_mb_arg(need(i, argc, argv));
+      } else if (flag == "--webui") {
+        webui_ep = webui::parse_listen(need(i, argc, argv));
       } else if (!flag.empty() && flag[0] == '-') {
         throw std::runtime_error(flag);
       } else if (text_arg) {
@@ -603,6 +608,9 @@ int main(int argc, char** argv) {
     if (to && out_file) throw std::runtime_error("--to");
     if (keep_open && !from && !to) throw std::runtime_error("--keep-open");
     if (keep_open && (out_file || wav_stdout)) throw std::runtime_error("--keep-open");
+    if (webui_ep && (from || to || keep_open || out_file || wav_stdout || text_arg)) {
+      throw std::runtime_error("--webui");
+    }
 
     nn::Context ctx;
     llm::configure_context(ctx, placement, /*for_training=*/false);
@@ -649,6 +657,113 @@ int main(int argc, char** argv) {
           std::get<nn::TransformerConfig>(codec_loaded->model.network().config());
       if (!model_cfg.causal) throw std::runtime_error("causal");
       if (model_cfg.vocab_size < llm::speech::kVocab) throw std::runtime_error("vocab");
+    }
+
+    if (webui_ep) {
+      std::string model_label = std::filesystem::path(model_arg).filename().string();
+      if (model_label.empty()) model_label = model_arg;
+      const std::vector<std::string> speakers = qwen_tts ? qwen_tts->speakers() : std::vector<std::string>{};
+      const std::vector<std::string> languages = qwen_tts ? qwen_tts->languages() : std::vector<std::string>{};
+      std::mutex mu;
+      std::mt19937 rng(static_cast<uint32_t>(seed));
+      const std::string page = webui::speech_page_html();
+      webui::Server server;
+      server.run_blocking(webui_ep->host, webui_ep->port, [&](const webui::Request& req) -> webui::Response {
+        if (req.method == "GET" && (req.path == "/" || req.path == "/index.html")) {
+          return webui::html_ok(page);
+        }
+        if (req.method == "GET" && req.path == "/api/info") {
+          std::ostringstream oss;
+          oss << "{\"mode\":\"speech\",\"model\":" << webui::json_escape(model_label)
+              << ",\"kind\":" << webui::json_escape(qwen_tts ? "qwen3_tts" : "codec")
+              << ",\"sample_rate\":" << out_sample_rate
+              << ",\"speakers\":" << webui::json_string_array(speakers)
+              << ",\"languages\":" << webui::json_string_array(languages)
+              << ",\"speaker\":" << webui::json_escape(qwen_cfg.speaker)
+              << ",\"language\":" << webui::json_escape(qwen_cfg.language)
+              << ",\"instruct\":" << webui::json_escape(qwen_cfg.instruct)
+              << ",\"max_new_tokens\":" << (qwen_tts ? qwen_cfg.max_new_tokens : codec_cfg.max_new_tokens)
+              << ",\"temperature\":" << (qwen_tts ? qwen_cfg.temperature : codec_cfg.temperature)
+              << ",\"top_k\":" << (qwen_tts ? qwen_cfg.top_k : codec_cfg.top_k)
+              << ",\"top_p\":" << (qwen_tts ? qwen_cfg.top_p : codec_cfg.top_p)
+              << ",\"repetition_penalty\":" << (qwen_tts ? qwen_cfg.repetition_penalty : codec_cfg.repetition_penalty)
+              << ",\"seed\":" << seed << "}";
+          return webui::json_ok(oss.str());
+        }
+        if (req.method == "POST" && req.path == "/api/synthesize") {
+          llm_example::Json j;
+          try {
+            j = llm_example::parse_json(req.body);
+          } catch (...) {
+            return webui::json_error(400, "invalid json");
+          }
+          const auto* txt_j = j.find("text");
+          if (!txt_j || txt_j->kind != llm_example::Json::Kind::String || txt_j->s.empty()) {
+            return webui::json_error(400, "text is required");
+          }
+          int rseed = seed;
+          if (const auto* v = j.find("seed"); v && v->kind == llm_example::Json::Kind::Number) {
+            rseed = static_cast<int>(v->n);
+          }
+          std::lock_guard<std::mutex> lk(mu);
+          rng.seed(static_cast<uint32_t>(rseed));
+          const auto t0 = std::chrono::steady_clock::now();
+          llm::speech::Wave wave;
+          if (qwen_tts) {
+            llm::qwen3_tts::Config rcfg = qwen_cfg;
+            if (const auto* v = j.find("speaker"); v && v->kind == llm_example::Json::Kind::String) rcfg.speaker = v->s;
+            if (const auto* v = j.find("language"); v && v->kind == llm_example::Json::Kind::String && !v->s.empty()) {
+              rcfg.language = v->s;
+            }
+            if (const auto* v = j.find("instruct"); v && v->kind == llm_example::Json::Kind::String) rcfg.instruct = v->s;
+            if (const auto* v = j.find("max_new_tokens"); v && v->kind == llm_example::Json::Kind::Number) {
+              rcfg.max_new_tokens = static_cast<int>(v->n);
+            }
+            if (const auto* v = j.find("temperature"); v && v->kind == llm_example::Json::Kind::Number) {
+              rcfg.temperature = static_cast<float>(v->n);
+              rcfg.subtalker_temperature = rcfg.temperature;
+            }
+            if (const auto* v = j.find("top_k"); v && v->kind == llm_example::Json::Kind::Number) {
+              rcfg.top_k = static_cast<int>(v->n);
+              rcfg.subtalker_top_k = rcfg.top_k;
+            }
+            if (const auto* v = j.find("top_p"); v && v->kind == llm_example::Json::Kind::Number) {
+              rcfg.top_p = static_cast<float>(v->n);
+              rcfg.subtalker_top_p = rcfg.top_p;
+            }
+            if (const auto* v = j.find("repetition_penalty"); v && v->kind == llm_example::Json::Kind::Number) {
+              rcfg.repetition_penalty = static_cast<float>(v->n);
+            }
+            wave = qwen_tts->synthesize(txt_j->s, rcfg, rng);
+          } else {
+            llm::speech::SpeechConfig rcfg = codec_cfg;
+            if (const auto* v = j.find("max_new_tokens"); v && v->kind == llm_example::Json::Kind::Number) {
+              rcfg.max_new_tokens = static_cast<int>(v->n);
+            }
+            if (const auto* v = j.find("temperature"); v && v->kind == llm_example::Json::Kind::Number) {
+              rcfg.temperature = static_cast<float>(v->n);
+            }
+            if (const auto* v = j.find("top_k"); v && v->kind == llm_example::Json::Kind::Number) {
+              rcfg.top_k = static_cast<int>(v->n);
+            }
+            if (const auto* v = j.find("top_p"); v && v->kind == llm_example::Json::Kind::Number) {
+              rcfg.top_p = static_cast<float>(v->n);
+            }
+            if (const auto* v = j.find("repetition_penalty"); v && v->kind == llm_example::Json::Kind::Number) {
+              rcfg.repetition_penalty = static_cast<float>(v->n);
+            }
+            validate_cfg(rcfg);
+            wave = llm::speech::synthesize(ctx, codec_loaded->model, txt_j->s, rcfg, rng);
+          }
+          const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::steady_clock::now() - t0)
+                              .count();
+          const std::vector<unsigned char> wav = llm::speech::wav_bytes(wave);
+          return webui::bytes_ok("audio/wav", wav.data(), wav.size(), {{"X-Elapsed-Ms", std::to_string(ms)}});
+        }
+        return webui::json_error(404, "not found");
+      });
+      return 0;
     }
 
     tcp_stream::OwnedFd listener;
